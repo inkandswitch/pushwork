@@ -370,8 +370,18 @@ program
 		const snapshot = await sync(process.cwd(), { nuclear: opts.nuclear }, report, warn);
 		out.done(); // complete the final phase line before the summary
 		reportSync(snapshot);
-		out.outro(opts.nuclear ? "nuclear synced" : "synced");
+		const conflicts = snapshot?.conflicts ?? [];
+		if (out.isPorcelain) for (const p of conflicts) out.log(`conflict\t${p}`);
+		out.outro(
+			conflicts.length > 0
+				? `synced, with ${plural(conflicts.length, "file")} in conflict`
+				: opts.nuclear
+					? "nuclear synced"
+					: "synced",
+		);
 		flushWarnings();
+		// Like git merge: a conflict is a failure the caller must see.
+		if (conflicts.length > 0) process.exitCode = 1;
 	});
 
 program
@@ -496,7 +506,8 @@ program
 
 program
 	.parseAsync(process.argv)
-	.then(() => out.exit(0))
+	// A command may set process.exitCode (sync does, for conflicts).
+	.then(() => out.exit(typeof process.exitCode === "number" ? process.exitCode : 0))
 	.catch((err) => {
 		out.error(err instanceof Error ? err.message : String(err));
 		out.exit(1);
