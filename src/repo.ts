@@ -554,6 +554,42 @@ export async function waitForServerSync<T>(
 	}
 }
 
+/**
+ * Wait until we hold every commit the server has advertised for each of
+ * `handles` (pull-complete), or `maxMs` passes. Lighter than
+ * {@link waitForServerSync}: no local-settle idle and no push confirmation.
+ * Returns the handles confirmed pulled. On the legacy backend there are no
+ * server heads to check, so it settles briefly on each and counts them all.
+ */
+export async function waitForPulled<T>(
+	repo: Repo,
+	handles: DocHandle<T>[],
+	backend: Backend,
+	{ maxMs = 8000, pollMs = 100 }: { maxMs?: number; pollMs?: number } = {},
+): Promise<Set<DocHandle<T>>> {
+	if (backend !== "subduction") {
+		await Promise.all(handles.map((h) => waitForSync(h, { idleMs: 300, maxMs })));
+		return new Set(handles);
+	}
+	const start = Date.now();
+	let waiting = handles;
+	for (;;) {
+		const serverPeerId = await connectedServerPeer(repo);
+		if (serverPeerId) {
+			waiting = waiting.filter((h) => {
+				const info = h.getSyncInfo(serverPeerId as never);
+				return !(info && h.containsHeads(info.lastHeads));
+			});
+		}
+		if (waiting.length === 0 || Date.now() - start >= maxMs) {
+			dlog("waitForPulled %d of %d after %dms", handles.length - waiting.length, handles.length, Date.now() - start);
+			const missing = new Set(waiting);
+			return new Set(handles.filter((h) => !missing.has(h)));
+		}
+		await new Promise((r) => setTimeout(r, pollMs));
+	}
+}
+
 export async function waitForSync<T>(
 	handle: DocHandle<T>,
 	{ minMs = 0, idleMs = 1500, maxMs = 15000, pollMs = 200 } = {},

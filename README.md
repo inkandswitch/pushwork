@@ -4,7 +4,7 @@ _Bidirectional directory synchronization using [Automerge](https://automerge.org
 
 pushwork turns any directory into a synchronized, conflict-free replicated folder. Initialize a directory to get a shareable `automerge:` URL, hand that URL to another machine (or another person), and `clone` it. From then on, `sync` reconciles both working trees through a WebSocket relay — concurrent edits, additions, deletions, and renames all converge automatically because every file is backed by an Automerge document.
 
-It feels a bit like Git, but the "merge" is a CRDT: there are no merge conflicts to resolve by hand, and character-level edits to text files combine cleanly.
+It feels a bit like Git. Edits made live in a shared document (an editor open on a file doc) merge as a CRDT, character by character. `sync`, which turns whole files on disk into edits, merges the way Git does: against the version last synced, line by line, so the same change made in two checkouts lands once. Changes to the same lines from two sides are a conflict, marked in the file for you to resolve, and `sync` exits 1 until then. See [design/sync.md](design/sync.md).
 
 ## Requirements
 
@@ -69,7 +69,7 @@ pushwork diff
 | --- | --- |
 | `pushwork init [dir]` | Initialize pushwork in a directory (default `.`). |
 | `pushwork clone <url> <dir>` | Clone an `automerge:` URL into a directory. |
-| `pushwork sync` | Sync local changes with peers and merge remote changes to disk. |
+| `pushwork sync` | Sync local changes with peers and merge remote changes to disk. Exits 1 if a file is left in conflict. |
 | `pushwork save` (alias `commit`) | Commit local changes to local storage without contacting the server. |
 | `pushwork status` | Show changes against the saved state. |
 | `pushwork diff [path]` | Show textual diffs of local changes; optionally limit to `path`. |
@@ -136,6 +136,8 @@ pushwork stores all of its metadata under `.pushwork/` at the repo root:
 | `.pushwork/config.json` | Repo configuration (see below). |
 | `.pushwork/storage/` | Automerge CRDT storage (`NodeFSStorageAdapter`). |
 | `.pushwork/snarf/index.json` | Local stash entries (see [Stashing changes](#stashing-changes)). |
+| `.pushwork/last-sync.json` | Each file's doc and the heads of the version last written to disk: the base `sync` merges against. |
+| `.pushwork/conflicts.json` | Files left in conflict by the last `sync` (absent when there are none). |
 
 `config.json` is currently at version `4`:
 

@@ -56,6 +56,24 @@ async function pushwork(
 	}
 }
 
+async function pushworkExit(
+	args: string[],
+	cwd?: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+	try {
+		const r = await execFileP("node", [CLI, ...args], {
+			cwd,
+			env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" },
+			timeout: 90_000,
+			maxBuffer: 16 * 1024 * 1024,
+		});
+		return { code: 0, ...r };
+	} catch (err: any) {
+		if (typeof err.code !== "number") throw err;
+		return { code: err.code, stdout: err.stdout ?? "", stderr: err.stderr ?? "" };
+	}
+}
+
 async function pathExists(p: string): Promise<boolean> {
 	try {
 		await fs.access(p);
@@ -447,6 +465,89 @@ describe.each(BACKENDS)("pushwork — $name backend", ({ flags }) => {
 				expect(await readText(path.join(c, "shared.txt"))).toBe(
 					"shared content",
 				);
+			},
+			TEST_TIMEOUT,
+		);
+	});
+
+	describe("sync — three-way against the server's copy", () => {
+		async function setupPair(initial: Record<string, string>) {
+			const a = path.join(workRoot, "a");
+			const b = path.join(workRoot, "b");
+			await fs.mkdir(a);
+			for (const [name, text] of Object.entries(initial)) {
+				await fs.writeFile(path.join(a, name), text);
+			}
+			await pushwork(["init", ...flags], a);
+			const url = (await pushwork(["url"], a)).stdout.trim();
+			await pushwork(["clone", ...flags, url, b]);
+			return { a, b };
+		}
+
+		it(
+			"the same change made in two checkouts lands once, not twice",
+			async () => {
+				// Two checkouts of one git commit: B has the new text on disk but
+				// has not heard that A already published it.
+				const before = "const answering = plugins.filter(isAnswering)\nreturn response\n";
+				const after = "const answering = answeringPlugins\nreturn accepted\n";
+				const { a, b } = await setupPair({ "code.js": before });
+				await fs.writeFile(path.join(a, "code.js"), after);
+				await fs.writeFile(path.join(b, "code.js"), after);
+
+				await pushwork(["sync"], a);
+				await pushwork(["sync"], b);
+				await pushwork(["sync"], a);
+
+				expect(await readText(path.join(b, "code.js"))).toBe(after);
+				expect(await readText(path.join(a, "code.js"))).toBe(after);
+			},
+			TEST_TIMEOUT,
+		);
+
+		it(
+			"changes to different lines of one file from two checkouts both land",
+			async () => {
+				const { a, b } = await setupPair({ "notes.txt": "one\ntwo\nthree\nfour\nfive\n" });
+				await fs.writeFile(path.join(a, "notes.txt"), "ONE\ntwo\nthree\nfour\nfive\n");
+				await fs.writeFile(path.join(b, "notes.txt"), "one\ntwo\nthree\nfour\nFIVE\n");
+
+				await pushwork(["sync"], a);
+				await pushwork(["sync"], b);
+				await pushwork(["sync"], a);
+
+				const merged = "ONE\ntwo\nthree\nfour\nFIVE\n";
+				expect(await readText(path.join(a, "notes.txt"))).toBe(merged);
+				expect(await readText(path.join(b, "notes.txt"))).toBe(merged);
+			},
+			TEST_TIMEOUT,
+		);
+
+		it(
+			"changes to the same line conflict: markers on disk, the server untouched, a failing exit, until resolved",
+			async () => {
+				const { a, b } = await setupPair({ "x.txt": "top\nmiddle\nbottom\n" });
+				await fs.writeFile(path.join(a, "x.txt"), "top\nfrom A\nbottom\n");
+				await pushwork(["sync"], a);
+				await fs.writeFile(path.join(b, "x.txt"), "top\nfrom B\nbottom\n");
+
+				const first = await pushworkExit(["--porcelain", "sync"], b);
+				expect(first.code).toBe(1);
+				expect(first.stdout).toContain("conflict\tx.txt");
+				const marked = await readText(path.join(b, "x.txt"));
+				expect(marked).toContain("<<<<<<< local\nfrom B\n");
+				expect(marked).toContain("=======\nfrom A\n>>>>>>> server\n");
+
+				// Nothing of B's reached the server, and syncing again doesn't push the markers.
+				expect((await pushworkExit(["sync"], b)).code).toBe(1);
+				await pushwork(["sync"], a);
+				expect(await readText(path.join(a, "x.txt"))).toBe("top\nfrom A\nbottom\n");
+
+				// Resolved by hand, it syncs.
+				await fs.writeFile(path.join(b, "x.txt"), "top\nfrom A and B\nbottom\n");
+				expect((await pushworkExit(["sync"], b)).code).toBe(0);
+				await pushwork(["sync"], a);
+				expect(await readText(path.join(a, "x.txt"))).toBe("top\nfrom A and B\nbottom\n");
 			},
 			TEST_TIMEOUT,
 		);
