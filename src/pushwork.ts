@@ -1,37 +1,26 @@
 import * as fs from "fs/promises";
-import * as os from "os";
 import * as path from "path";
-import {
-	isValidAutomergeUrl,
-	type AutomergeUrl,
-	type DocHandle,
-	type Repo,
-	type UrlHeads,
-} from "@automerge/automerge-repo";
+import { createMemoryStorage } from "@automerge/automerge-subduction";
 import {
 	CONFIG_VERSION,
 	configExists,
 	pushworkDir,
 	readConfig,
+	readOldConfig,
 	storageDir,
 	writeConfig,
-	type Backend,
 	type PushworkConfig,
 } from "./config.js";
+import { Docs, type SyncReport } from "./docs.js";
 import { loadIgnore } from "./ignore.js";
 import { ATTRIBUTES_FILE, readAttributes } from "./attributes.js";
-import { byteEq, walkDir, writeFileAtomic } from "./fs-tree.js";
+import { byteEq, walkDir, writeFileAtomic, writeFileMkdir, type FileTree } from "./fs-tree.js";
+import { loadSeed, signerFrom } from "./key.js";
 import { log } from "./log.js";
-import {
-	openRepo,
-	safeShutdown,
-	waitForConnection,
-	waitForSync,
-	waitForServerSync,
-	waitForPulled,
-	type Connection,
-	type SyncSnapshot,
-} from "./repo.js";
+import { decide, hasConflictMarkers } from "./merge.js";
+import { FsStorage } from "./storage.js";
+import { readUrlAttr, writeUrlAttrs } from "./xattr.js";
+import { encodeHeads, isValidAutomergeUrl, stripHeads, type AutomergeUrl } from "./url.js";
 import {
 	appendSnarf,
 	decodeBytes,
@@ -39,31 +28,28 @@ import {
 	listSnarfs,
 	takeSnarf,
 	type Snarf,
-	type SnarfEntry,
 } from "./snarf.js";
 import {
 	applyFileEntry,
-	contentToBytes,
-	flattenLeaves,
+	installShape,
+	listShapes,
+	removeShape,
 	isInArtifactDir,
 	makeFileEntry,
-	newDir,
 	normalizeArtifactDir,
 	patchworkFolderShape,
-	pinUrl,
 	readFileEntry,
 	resolveShape,
-	setFileAt,
-	stripHeads,
 	vfsShape,
+	type File,
 	type Shape,
 	type UnixFileEntry,
-	type VfsNode,
 } from "./shapes/index.js";
 import { loadCustomShape } from "./shapes/custom.js";
-import { decide, hasConflictMarkers } from "./merge.js";
 
 const dlog = log("pushwork");
+
+export const DEFAULT_SERVER = "wss://subduction.sync.inkandswitch.com";
 
 const DEFAULT_ARTIFACT_DIRECTORIES = ["dist"];
 
@@ -71,22 +57,99 @@ const DEFAULT_ARTIFACT_DIRECTORIES = ["dist"];
 export type Reporter = (phase: string) => void;
 const noReport: Reporter = () => {};
 
-/** Surfaces a non-fatal warning (e.g. a settings override) to the user. */
+/** Surfaces a non-fatal warning to the user. */
 export type Warn = (message: string) => void;
 const noWarn: Warn = () => {};
 
-/** Decides whether a repo-relative posix path is an artifact (stored as an
- *  immutable, heads-pinned blob rather than a live CRDT doc). */
+/** Whether a repo-relative posix path is an artifact (immutable, heads-pinned). */
 type IsArtifact = (posixPath: string) => boolean;
 
-/**
- * Build the artifact classifier for an operation. A repo-level
- * `.pushworkattributes` file travels with the repo content, so its `artifact`
- * rules take precedence over the local `.pushwork/config.json`
- * `artifactDirectories`. When the attributes file is present *and* the local
- * config also lists directories, we warn — the local list is being ignored in
- * favor of the one the repo carries.
- */
+type Files = Map<string, File>;
+
+/** The server's verdict plus the root doc's heads (bs58check, as in URLs). */
+export type SyncSummary = SyncReport & { url: AutomergeUrl; heads: string[] };
+
+export type RepoSummary = {
+	url: AutomergeUrl;
+	files: number;
+	sync: SyncSummary;
+};
+
+/** A sync's result: the server's verdict, plus the paths left in conflict. */
+export type SyncResult = SyncSummary & { conflicts: string[] };
+
+export type InitOpts = {
+	dir: string;
+	shape: string;
+	artifactDirectories?: readonly string[];
+	online?: boolean; // default: true
+	syncServer?: string;
+};
+
+export type CloneOpts = {
+	url: string;
+	dir: string;
+	shape: string;
+	artifactDirectories?: readonly string[];
+	syncServer?: string;
+	// Asked whether to download and run the root doc's `.pushworkStrategy` as a
+	// custom shape. Returning false (or omitting it) falls back to `shape`.
+	onStrategyDoc?: (info: {
+		url: AutomergeUrl;
+		viewCode: () => string;
+	}) => Promise<boolean> | boolean;
+};
+
+export type Diff = {
+	added: string[];
+	modified: string[];
+	deleted: string[];
+	renamed: { from: string; to: string }[];
+};
+
+export type Change = {
+	path: string;
+	kind: "added" | "modified" | "deleted" | "renamed";
+	/** A renamed file's old path. */
+	from?: string;
+	before?: Uint8Array;
+	after?: Uint8Array;
+};
+
+async function openDocs(root: string, server?: string): Promise<Docs> {
+	return Docs.open({
+		storage: await FsStorage.open(storageDir(root)),
+		signer: signerFrom(await loadSeed()),
+		server,
+	});
+}
+
+async function openRepo(cwd: string, { online = false } = {}) {
+	const root = path.resolve(cwd);
+	const config = await readConfig(root);
+	const docs = await openDocs(root, online ? (config.syncServer ?? DEFAULT_SERVER) : undefined);
+	return { root, config, docs };
+}
+
+// The tree as last saved, with every file's bytes. Offline; the caller calls close.
+async function loadSavedTree(cwd: string) {
+	const { root, config, docs } = await openRepo(cwd);
+	const close = () => docs.close();
+	try {
+		const shape = await resolveShape(config.shape);
+		const files = await readSaved(docs, shape, config.rootUrl);
+		return { root, config, docs, shape, files, close };
+	} catch (e) {
+		await close();
+		throw e;
+	}
+}
+
+async function summarize(docs: Docs, url: AutomergeUrl): Promise<SyncSummary> {
+	return { ...docs.report(), url, heads: encodeHeads(await docs.heads(url)) };
+}
+
+// A `.pushworkattributes` with artifact rules wins over config.json's artifactDirectories.
 async function resolveIsArtifact(
 	root: string,
 	configDirs: readonly string[],
@@ -100,60 +163,10 @@ async function resolveIsArtifact(
 					`artifactDirectories [${configDirs.join(", ")}] from .pushwork/config.json`,
 			);
 		}
-		dlog("artifact source: %s", ATTRIBUTES_FILE);
 		return (p) => attrs.isArtifact(p);
 	}
-	dlog("artifact source: config artifactDirectories %o", configDirs);
 	return (p) => isInArtifactDir(p, configDirs);
 }
-
-/** Result of init/clone: the root doc URL, how many files it tracks, and — when
- * run online — how it stands relative to the sync server (see {@link SyncSnapshot}). */
-export type RepoSummary = {
-	url: AutomergeUrl;
-	files: number;
-	sync?: SyncSnapshot;
-};
-
-export type InitOpts = {
-	dir: string;
-	backend: Backend;
-	shape: string;
-	artifactDirectories?: readonly string[];
-	online?: boolean; // default: true
-};
-
-export type CloneOpts = {
-	url: string;
-	dir: string;
-	backend: Backend;
-	shape: string;
-	artifactDirectories?: readonly string[];
-	online?: boolean; // default: true
-	// If the URL turns out to be a legacy "branches" doc, this callback is
-	// invoked with the available branch entries and must return the URL to
-	// clone instead. If absent, clone throws.
-	onBranchesDoc?: (info: {
-		title?: string;
-		branches: { name: string; url: AutomergeUrl }[];
-	}) => Promise<AutomergeUrl> | AutomergeUrl;
-	// If the root doc has no recognized @patchwork.type but declares a
-	// `.pushworkStrategy` automerge URL, this callback is invoked to decide
-	// whether to download that strategy module and run it as a custom shape.
-	// `viewCode` returns the strategy source so the user can inspect it before
-	// approving. Returning false (or omitting the callback) skips the strategy
-	// and falls back to `opts.shape`.
-	onStrategyDoc?: (info: {
-		url: AutomergeUrl;
-		viewCode: () => string;
-	}) => Promise<boolean> | boolean;
-};
-
-export type Diff = {
-	added: string[];
-	modified: string[];
-	deleted: string[];
-};
 
 export async function init(
 	opts: InitOpts,
@@ -162,13 +175,11 @@ export async function init(
 ): Promise<RepoSummary> {
 	const root = path.resolve(opts.dir);
 	const online = opts.online ?? true;
-	dlog("init root=%s backend=%s shape=%s online=%s", root, opts.backend, opts.shape, online);
+	dlog("init root=%s shape=%s online=%s", root, opts.shape, online);
 	if (await configExists(root)) {
 		throw new Error(`pushwork already initialized at ${root}`);
 	}
-	// A `.pushworkattributes` file already in the working tree is authoritative;
-	// keep config.json's artifactDirectories empty so it never fights the
-	// repo-carried attributes (and never triggers an override warning later).
+	// An existing `.pushworkattributes` is authoritative; keep config.json's list empty.
 	const attrs = await readAttributes(root);
 	if (attrs?.hasArtifactRules && opts.artifactDirectories?.length) {
 		warn(
@@ -179,251 +190,225 @@ export async function init(
 	const artifactDirs = attrs?.hasArtifactRules
 		? []
 		: normalizeDirs(opts.artifactDirectories ?? DEFAULT_ARTIFACT_DIRECTORIES);
-	const isArtifactPath: IsArtifact = attrs?.hasArtifactRules
+	const isArtifact: IsArtifact = attrs?.hasArtifactRules
 		? (p) => attrs.isArtifact(p)
 		: (p) => isInArtifactDir(p, artifactDirs);
-	dlog("init artifactDirs=%o attributes=%s", artifactDirs, Boolean(attrs?.hasArtifactRules));
-	await fs.mkdir(pushworkDir(root), { recursive: true });
 
-	const repo = await openRepo(opts.backend, storageDir(root), { offline: !online });
-	// Start measuring the connection now so the local walk/encode overlaps it.
-	const connWait = online ? waitForConnection(repo, opts.backend) : undefined;
+	const docs = await openDocs(root, online ? (opts.syncServer ?? DEFAULT_SERVER) : undefined);
 	try {
 		const shape = await resolveShape(opts.shape);
-		const ig = await loadIgnore(root);
 		report("Reading working tree");
-		const fsFiles = await walkDir(root, ig);
-		dlog("init walked %d files", fsFiles.size);
-
-		const title = path.basename(root) || undefined;
-		report(`Encoding ${fsFiles.size} ${fsFiles.size === 1 ? "file" : "files"}`);
-		const tree = await pushFiles(repo, fsFiles, undefined, isArtifactPath);
-		const folderUrl = await shape.encode({
-			repo,
-			tree,
-			title,
-			isArtifactDir: isArtifactPath,
+		const fsFiles = await walk(root);
+		report(`Encoding ${plural(fsFiles.size, "file")}`);
+		const url = await writeFiles(docs, shape, fsFiles, undefined, isArtifact, {
+			title: path.basename(root) || undefined,
 		});
-		dlog("init encoded folder=%s title=%s", folderUrl, title);
-		const folderHandle = await repo.find<unknown>(folderUrl);
-		// The disk is exactly what was just encoded.
-		const record: LastSync = new Map();
-		for (const [p, url] of flattenLeaves(tree)) {
-			record.set(p, { url: stripHeads(url), heads: (await repo.find<UnixFileEntry>(url)).heads() });
-		}
-
-		let sync: SyncSnapshot | undefined;
-		if (online) {
-			report(
-				`Publishing ${fsFiles.size} ${fsFiles.size === 1 ? "file" : "files"} to the sync server`,
-			);
-			stampLastSyncAt(folderHandle);
-			sync = await waitForServerSync(repo, folderHandle, opts.backend, {
-				idleMs: 1500,
-				maxMs: 15000,
-			});
-		}
-
+		dlog("init root doc %s", url);
+		if (docs.online) report(`Publishing ${plural(fsFiles.size, "file")} to the sync server`);
+		await docs.sync();
 		await writeConfig(root, {
 			version: CONFIG_VERSION,
-			rootUrl: folderUrl,
-			backend: opts.backend,
+			rootUrl: url,
 			shape: opts.shape,
 			artifactDirectories: artifactDirs,
+			...(opts.syncServer ? { syncServer: opts.syncServer } : {}),
 		});
-		await writeLastSync(root, record);
-		await attachConnectMs(sync, connWait);
-		dlog("init complete: rootUrl=%s files=%d synced=%s", folderUrl, fsFiles.size, sync?.synced);
-		return { url: folderUrl, files: fsFiles.size, sync };
+		// the disk is exactly what was just encoded
+		const files = await readSaved(docs, shape, url);
+		await writeUrlAttrs(root, files);
+		await writeLastSync(root, await recordOf(docs, files));
+		return { url, files: fsFiles.size, sync: await summarize(docs, url) };
 	} finally {
-		await safeShutdown(repo);
+		await docs.close();
 	}
 }
 
-export async function clone(
-	opts: CloneOpts,
-	report: Reporter = noReport,
-): Promise<RepoSummary> {
+type Attach = "clone" | "track" | "merge";
+
+// Sets up `opts.dir` to follow an existing url. clone makes the directory match
+// it; track leaves the directory alone; merge writes the files only the url has.
+async function attach(opts: CloneOpts, mode: Attach, report: Reporter): Promise<RepoSummary> {
 	if (!isValidAutomergeUrl(opts.url)) {
 		throw new Error(`invalid automerge URL: ${opts.url}`);
 	}
+	const url = stripHeads(opts.url);
 	const root = path.resolve(opts.dir);
-	dlog("clone url=%s root=%s backend=%s shape=%s", opts.url, root, opts.backend, opts.shape);
-	await fs.mkdir(root, { recursive: true });
+	dlog("%s url=%s root=%s shape=%s", mode, url, root, opts.shape);
 	if (await configExists(root)) {
 		throw new Error(`pushwork already initialized at ${root}`);
 	}
 	await fs.mkdir(pushworkDir(root), { recursive: true });
 
-	const online = opts.online ?? true;
-	const repo = await openRepo(opts.backend, storageDir(root), { offline: !online });
-	const connWait = online ? waitForConnection(repo, opts.backend) : undefined;
+	const server = opts.syncServer ?? DEFAULT_SERVER;
+	const docs = await openDocs(root, server);
 	try {
+		if (!docs.online) {
+			throw new Error(`could not connect to ${server}: ${docs.report().error}`);
+		}
 		report("Fetching repository");
-		let folderHandle = await repo.find<unknown>(opts.url as AutomergeUrl);
-		if (online) {
-			await waitForSync(folderHandle, { idleMs: 1500, maxMs: 15000 });
+		const { shape, shapeName } = await resolveCloneShape(docs, url, root, opts);
+		report("Downloading files");
+		const remote = await readSaved(docs, shape, url);
+		const files = remote.size;
+		if (mode === "clone") {
+			await materialize(root, remote);
+			await writeLastSync(root, await recordOf(docs, remote));
+		} else if (mode === "merge") {
+			const present = await walk(root);
+			for (const [posixPath, { bytes }] of remote) {
+				if (present.has(posixPath)) continue;
+				await writeFileMkdir(path.join(root, fromPosix(posixPath)), bytes);
+			}
 		}
 
-		let storedUrl: AutomergeUrl = opts.url as AutomergeUrl;
-		const branchesDoc = asBranchesDoc(folderHandle.doc());
-		if (branchesDoc) {
-			if (!opts.onBranchesDoc) {
-				throw new Error(
-					`URL ${opts.url} is a legacy branches doc; pushwork no longer supports branches. Provide an onBranchesDoc callback (or use the CLI, which will prompt you to pick a branch).`,
-				);
-			}
-			const branches = Object.entries(branchesDoc.branches).map(
-				([name, url]) => ({ name, url }),
-			);
-			const chosenUrl = await opts.onBranchesDoc({
-				title: branchesDoc.title,
-				branches,
-			});
-			dlog("clone branches doc → chose %s", chosenUrl);
-			folderHandle = await repo.find<unknown>(chosenUrl);
-			if (online) {
-				await waitForSync(folderHandle, { idleMs: 1500, maxMs: 15000 });
-			}
-			storedUrl = chosenUrl;
-		}
-
-		const { shape, shapeName } = await resolveCloneShape({
-			opts,
-			repo,
-			root,
-			online,
-			folderHandle,
-		});
-
-		const tree = await shape.decode({ repo, root: folderHandle });
-		const fileCount = flattenLeaves(tree).size;
-		report(`Downloading ${fileCount} ${fileCount === 1 ? "file" : "files"}`);
-		const record = await materializeTree(repo, root, tree);
-
-		// Now that the tree (including any `.pushworkattributes`) is on disk,
-		// decide what to record locally. If the repo carries its own artifact
-		// attributes, leave config.json's list empty so it defers to them and
-		// never triggers an override warning on later operations.
-		const cloned = await readAttributes(root);
-		const artifactDirs = cloned?.hasArtifactRules
+		// If the repo carries its own artifact attributes, config.json defers to them.
+		const attrs = await readAttributes(root);
+		const artifactDirs = attrs?.hasArtifactRules
 			? []
 			: normalizeDirs(opts.artifactDirectories ?? DEFAULT_ARTIFACT_DIRECTORIES);
-
-		// Confirm we hold everything the server has for the root doc before we
-		// declare the clone done, and capture both head sets for reporting.
-		const sync = online
-			? await waitForServerSync(repo, folderHandle, opts.backend, {
-					idleMs: 1500,
-					maxMs: 15000,
-				})
-			: undefined;
-
 		await writeConfig(root, {
 			version: CONFIG_VERSION,
-			rootUrl: storedUrl,
-			backend: opts.backend,
+			rootUrl: url,
 			shape: shapeName,
 			artifactDirectories: artifactDirs,
+			...(opts.syncServer ? { syncServer: opts.syncServer } : {}),
 		});
-		await writeLastSync(root, record);
-		await attachConnectMs(sync, connWait);
-		dlog("clone complete files=%d synced=%s", fileCount, sync?.synced);
-		return { url: storedUrl, files: fileCount, sync };
+		return { url, files, sync: await summarize(docs, url) };
 	} finally {
-		await safeShutdown(repo);
+		await docs.close();
 	}
 }
 
-// Reads `doc["@patchwork"].type` if present (e.g. "directory", "folder").
-function patchworkType(doc: unknown): string | undefined {
-	if (!doc || typeof doc !== "object") return undefined;
-	const meta = (doc as Record<string, unknown>)["@patchwork"];
-	if (!meta || typeof meta !== "object") return undefined;
-	const t = (meta as Record<string, unknown>).type;
-	return typeof t === "string" ? t : undefined;
+export const clone = (opts: CloneOpts, report: Reporter = noReport) =>
+	attach(opts, "clone", report);
+
+export const MIGRATION_BACKUP = "pushwork_migration_backup_safe_to_delete";
+
+/**
+ * Upgrade a pushwork 2 repo in place. The old `.pushwork` contents move to
+ * `.pushwork/${MIGRATION_BACKUP}/`, then the root url is tracked afresh.
+ * Nothing is pushed: the next `sync` publishes whatever differs, so check `status` first.
+ */
+export async function migrate(
+	cwd: string,
+	opts: { syncServer?: string } = {},
+	report: Reporter = noReport,
+): Promise<RepoSummary> {
+	const root = path.resolve(cwd);
+	const old = await readOldConfig(root);
+	if (!old) throw new Error("this repo is already up to date");
+	const dir = pushworkDir(root);
+	const backup = path.join(dir, MIGRATION_BACKUP);
+	const moved = (await fs.readdir(dir)).filter((name) => name !== MIGRATION_BACKUP);
+	await fs.mkdir(backup, { recursive: true });
+	for (const name of moved) await fs.rename(path.join(dir, name), path.join(backup, name));
+	try {
+		return await attach(
+			{
+				url: old.rootUrl,
+				dir: root,
+				shape: old.shape,
+				artifactDirectories: old.artifactDirectories,
+				syncServer: opts.syncServer,
+			},
+			"track",
+			report,
+		);
+	} catch (e) {
+		await fs.rm(storageDir(root), { recursive: true, force: true });
+		for (const name of moved) await fs.rename(path.join(backup, name), path.join(dir, name));
+		await fs.rmdir(backup);
+		throw e;
+	}
 }
 
-// Reads a `.pushworkStrategy` automerge URL off the root doc, if present.
-function strategyUrl(doc: unknown): AutomergeUrl | undefined {
-	if (!doc || typeof doc !== "object") return undefined;
-	const v = (doc as Record<string, unknown>)[".pushworkStrategy"];
-	return typeof v === "string" && isValidAutomergeUrl(v) ? v : undefined;
+/** Follow `opts.url` from `opts.dir` without touching the files in it. */
+export const track = (opts: CloneOpts, report: Reporter = noReport) =>
+	attach(opts, "track", report);
+
+/**
+ * Join `opts.dir` and `opts.url` without losing anything on either side: files
+ * only the url has are written to disk, then a sync pushes the local files.
+ * Where both have a file, the local copy wins.
+ */
+export async function merge(
+	opts: CloneOpts,
+	report: Reporter = noReport,
+	warn: Warn = noWarn,
+): Promise<RepoSummary> {
+	const { url, files } = await attach(opts, "merge", report);
+	const sync = await syncWorkdir(path.resolve(opts.dir), report, warn);
+	return { url, files, sync };
 }
 
-// Picks the shape to decode a cloned repo with, based on the root doc:
-//   @patchwork.type === "directory" → vfs
-//   @patchwork.type === "folder"    → patchwork-folder
-//   otherwise, if a `.pushworkStrategy` URL is present, prompt (via
-//     opts.onStrategyDoc) to download + run it as a custom shape
-//   otherwise, fall back to the explicitly requested opts.shape
-// Returns the resolved Shape plus the name to record in config (a builtin
-// name, a repo-relative path to the downloaded strategy, or opts.shape).
-async function resolveCloneShape(args: {
-	opts: CloneOpts;
-	repo: Repo;
-	root: string;
-	online: boolean;
-	folderHandle: DocHandle<unknown>;
-}): Promise<{ shape: Shape; shapeName: string }> {
-	const { opts, repo, root, online, folderHandle } = args;
-	const doc = folderHandle.doc();
+type RootDoc = {
+	"@patchwork"?: { type?: unknown };
+	".pushworkStrategy"?: unknown;
+};
 
-	const type = patchworkType(doc);
-	if (type === "directory") {
-		dlog("clone shape: @patchwork.type=directory → vfs");
-		return { shape: vfsShape, shapeName: "vfs" };
-	}
-	if (type === "folder") {
-		dlog("clone shape: @patchwork.type=folder → patchwork-folder");
-		return { shape: patchworkFolderShape, shapeName: "patchwork-folder" };
-	}
+// @patchwork.type picks a builtin shape; otherwise a `.pushworkStrategy` may be
+// downloaded and run (with consent); otherwise opts.shape.
+async function resolveCloneShape(
+	docs: Docs,
+	url: AutomergeUrl,
+	root: string,
+	opts: CloneOpts,
+): Promise<{ shape: Shape; shapeName: string }> {
+	const doc = await docs.find<RootDoc>(url);
+	const type = doc["@patchwork"]?.type;
+	if (type === "directory") return { shape: vfsShape, shapeName: "vfs" };
+	if (type === "folder") return { shape: patchworkFolderShape, shapeName: "patchwork-folder" };
 
-	const sUrl = strategyUrl(doc);
-	if (sUrl) {
-		dlog("clone shape: root doc declares .pushworkStrategy=%s", sUrl);
+	const strategy = doc[".pushworkStrategy"];
+	if (isValidAutomergeUrl(strategy)) {
 		if (!opts.onStrategyDoc) {
 			throw new Error(
-				`root doc has no recognized @patchwork.type and declares a .pushworkStrategy (${sUrl}); refusing to download and run it without confirmation. Provide an onStrategyDoc callback (the CLI prompts you), or pass --shape explicitly.`,
+				`root doc has no recognized @patchwork.type and declares a .pushworkStrategy (${strategy}); refusing to run it without confirmation. Pass --shape explicitly.`,
 			);
 		}
-		const strategyHandle = await repo.find<UnixFileEntry>(sUrl);
-		if (online) {
-			await waitForSync(strategyHandle as DocHandle<unknown>, {
-				idleMs: 1500,
-				maxMs: 15000,
-			});
-		}
-		const { bytes } = readFileEntry(strategyHandle as DocHandle<unknown>);
-		const code = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-		const approved = await opts.onStrategyDoc({ url: sUrl, viewCode: () => code });
-		if (approved) {
+		const { bytes } = readFileEntry(await docs.find(strategy));
+		const code = new TextDecoder().decode(bytes);
+		if (await opts.onStrategyDoc({ url: strategy, viewCode: () => code })) {
 			const dest = path.join(pushworkDir(root), "strategy.mjs");
 			await fs.writeFile(dest, code, "utf8");
-			const shapeName = path.relative(root, dest);
-			dlog("clone shape: wrote strategy to %s, running it", dest);
-			return { shape: await loadCustomShape(dest), shapeName };
+			return { shape: await loadCustomShape(dest), shapeName: path.relative(root, dest) };
 		}
-		dlog("clone shape: user declined strategy, falling back to opts.shape");
 	}
-
-	dlog("clone shape: falling back to opts.shape=%s", opts.shape);
 	return { shape: await resolveShape(opts.shape), shapeName: opts.shape };
 }
 
-function asBranchesDoc(
-	doc: unknown,
-): { title?: string; branches: Record<string, AutomergeUrl> } | null {
-	if (!doc || typeof doc !== "object") return null;
-	const meta = (doc as Record<string, unknown>)["@patchwork"];
-	if (!meta || typeof meta !== "object") return null;
-	if ((meta as Record<string, unknown>).type !== "branches") return null;
-	const branches = (doc as Record<string, unknown>).branches;
-	if (!branches || typeof branches !== "object") return null;
-	return {
-		title: (meta as { title?: string }).title,
-		branches: branches as Record<string, AutomergeUrl>,
-	};
+/**
+ * Install a shape from a file, an http(s) url, or an automerge: url of a file
+ * doc, so `--shape <name>` finds it. The name defaults to the source's file name.
+ */
+export async function shapeInstall(
+	cwd: string,
+	source: string,
+	opts: { name?: string; syncServer?: string } = {},
+): Promise<{ name: string; path: string }> {
+	let code: string;
+	let file: string;
+	if (isValidAutomergeUrl(source)) {
+		const docs = await openDetached(path.resolve(cwd), source, opts.syncServer);
+		try {
+			await docs.sync([stripHeads(source)]);
+			const { bytes, entry } = readFileEntry(await docs.find(source));
+			code = new TextDecoder().decode(bytes);
+			file = entry.name;
+		} finally {
+			await docs.close();
+		}
+	} else if (/^https?:\/\//.test(source)) {
+		const res = await fetch(source);
+		if (!res.ok) throw new Error(`fetching ${source}: ${res.status} ${res.statusText}`);
+		code = await res.text();
+		file = path.posix.basename(new URL(source).pathname);
+	} else {
+		code = await fs.readFile(path.resolve(cwd, source), "utf8");
+		file = path.basename(source);
+	}
+	const name = opts.name ?? file.replace(/\.[^.]*$/, "");
+	return { name, path: await installShape(name, code) };
 }
 
 export async function url(cwd: string): Promise<AutomergeUrl> {
@@ -431,134 +416,71 @@ export async function url(cwd: string): Promise<AutomergeUrl> {
 	return config.rootUrl;
 }
 
-/**
- * Resolve the sync backend + storage for the detached `yoink`/`yeet` commands.
- * These act on a single doc by URL and don't touch the tracked tree, so they
- * work even outside a pushwork repo — no `.pushwork/config.json` required. When
- * a config is present its backend and on-disk storage are reused (so a legacy
- * repo keeps talking to the legacy server, and fetched docs land in the repo's
- * cache); otherwise we fall back to `backend ?? "subduction"` and an ephemeral
- * temp storage dir that `cleanup` removes on shutdown. An explicit `backend`
- * always wins over the config's.
- */
-async function openDetachedRepo(
-	root: string,
-	backend?: Backend,
-): Promise<{ repo: Repo; backend: Backend; cleanup: () => Promise<void> }> {
-	if (await configExists(root)) {
-		const config = await readConfig(root);
-		const resolved = backend ?? config.backend;
-		const repo = await openRepo(resolved, storageDir(root), {
-			offline: false,
-		});
-		return { repo, backend: resolved, cleanup: () => safeShutdown(repo) };
-	}
-	const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "pushwork-"));
-	dlog("openDetachedRepo no config; ephemeral storage=%s", tmp);
-	const resolved = backend ?? "subduction";
-	const repo = await openRepo(resolved, tmp, { offline: false });
-	return {
-		repo,
-		backend: resolved,
-		cleanup: async () => {
-			await safeShutdown(repo);
-			await fs.rm(tmp, { recursive: true, force: true });
-		},
-	};
+// Inside a repo, yoink/yeet use its server but not its storage: a doc the repo tracks
+// that changed underneath it would look like a local edit to its next sync and be undone.
+async function openDetached(root: string, url: AutomergeUrl, server?: string): Promise<Docs> {
+	dlog("detached %s", url);
+	const config = (await configExists(root)) ? await readConfig(root) : undefined;
+	return Docs.open({
+		storage: createMemoryStorage(),
+		signer: signerFrom(await loadSeed()),
+		server: server ?? config?.syncServer ?? DEFAULT_SERVER,
+	});
 }
 
 /**
- * Pull a single UnixFileEntry doc from `docUrl` and write its content to a
- * file on disk. Online: fetches the doc from the sync server. `destPath`
- * (relative to the repo root) overrides where it lands; if omitted, the
- * doc's own `name` field is used. Detached — the written file is an ordinary
- * working-tree file, not linked to `docUrl`; a later `save`/`sync` will track
- * it under a fresh file doc like any other path. Works outside a pushwork repo;
- * `backend` overrides the sync backend (default: the repo's config, else
- * subduction).
+ * Fetch one file doc and write its content to `destPath` (default: the doc's
+ * own name). The written file is not linked to the doc.
  */
 export async function yoink(
 	cwd: string,
 	docUrl: string,
 	destPath?: string,
-	backend?: Backend,
+	server?: string,
 ): Promise<{ path: string; bytes: number; url: AutomergeUrl }> {
 	if (!isValidAutomergeUrl(docUrl)) {
 		throw new Error(`invalid automerge URL: ${docUrl}`);
 	}
 	const root = path.resolve(cwd);
-	dlog("yoink url=%s dest=%s root=%s", docUrl, destPath ?? "(from doc)", root);
-
-	const { repo, cleanup } = await openDetachedRepo(root, backend);
+	const docs = await openDetached(root, docUrl, server);
 	try {
-		const handle = await repo.find<UnixFileEntry>(docUrl);
-		await waitForSync(handle as DocHandle<unknown>, { idleMs: 1500, maxMs: 15000 });
-		const { bytes, entry } = readFileEntry(handle as DocHandle<unknown>);
-
+		await docs.sync([stripHeads(docUrl)]);
+		const { bytes, entry } = readFileEntry(await docs.find(docUrl));
 		const rel = destPath ?? entry.name;
-		if (!rel) {
-			throw new Error(
-				`doc ${docUrl} has no name field; pass a destination path`,
-			);
-		}
+		if (!rel) throw new Error(`doc ${docUrl} has no name field; pass a destination path`);
 		const target = path.resolve(root, fromPosix(rel));
-		if (!target.startsWith(root + path.sep) && target !== root) {
+		if (!target.startsWith(root + path.sep)) {
 			throw new Error(`destination escapes the repo: ${rel}`);
 		}
-		await writeFileAtomic(target, bytes);
-		dlog("yoink wrote %s (%d bytes)", target, bytes.length);
-		return { path: path.relative(root, target), bytes: bytes.length, url: handle.url };
+		await writeFileMkdir(target, bytes);
+		return { path: path.relative(root, target), bytes: bytes.length, url: docUrl };
 	} finally {
-		await cleanup();
+		await docs.close();
 	}
 }
 
-/**
- * Push a single file from disk into the UnixFileEntry doc at `docUrl`,
- * mutating it in place (text content merges via Automerge.updateText; binary
- * is last-writer-wins). Online: publishes the change to the sync server so
- * peers holding `docUrl` see it. Detached — `srcPath` is read straight off
- * disk and need not be tracked by this repo. Works outside a pushwork repo;
- * `backend` overrides the sync backend (default: the repo's config, else
- * subduction).
- */
+/** Write one file from disk into the file doc at `docUrl`, in place, and push it. */
 export async function yeet(
 	cwd: string,
 	srcPath: string,
 	docUrl: string,
-	backend?: Backend,
-): Promise<{ path: string; bytes: number; url: AutomergeUrl }> {
+	server?: string,
+): Promise<{ path: string; bytes: number; url: AutomergeUrl; sync: SyncReport }> {
 	if (!isValidAutomergeUrl(docUrl)) {
 		throw new Error(`invalid automerge URL: ${docUrl}`);
 	}
 	const root = path.resolve(cwd);
-	const abs = path.resolve(root, fromPosix(srcPath));
-	dlog("yeet src=%s url=%s root=%s", abs, docUrl, root);
-
-	const bytes = new Uint8Array(await fs.readFile(abs));
+	const bytes = new Uint8Array(await fs.readFile(path.resolve(root, fromPosix(srcPath))));
 	const fresh = makeFileEntry(srcPath.split(path.sep).join("/"), bytes, false);
-
-	const { repo, backend: resolvedBackend, cleanup } = await openDetachedRepo(
-		root,
-		backend,
-	);
+	const bare = stripHeads(docUrl);
+	const docs = await openDetached(root, bare, server);
 	try {
-		const handle = await repo.find<UnixFileEntry>(stripHeads(docUrl));
-		// Catch up to the server before overwriting, then confirm our write made
-		// it back to the server.
-		await waitForServerSync(repo, handle as DocHandle<unknown>, resolvedBackend, {
-			idleMs: 1500,
-			maxMs: 15000,
-		});
-		applyFileEntry(handle, fresh);
-		await waitForServerSync(repo, handle as DocHandle<unknown>, resolvedBackend, {
-			idleMs: 1500,
-			maxMs: 15000,
-		});
-		dlog("yeet pushed %s (%d bytes) → %s", abs, bytes.length, handle.url);
-		return { path: srcPath, bytes: bytes.length, url: handle.url };
+		await docs.sync([bare]);
+		await docs.change<UnixFileEntry>(bare, (d) => applyFileEntry(d, fresh));
+		const sync = await docs.sync([bare]);
+		return { path: srcPath, bytes: bytes.length, url: bare, sync };
 	} finally {
-		await cleanup();
+		await docs.close();
 	}
 }
 
@@ -567,129 +489,332 @@ export async function sync(
 	opts: { nuclear?: boolean } = {},
 	report: Reporter = noReport,
 	warn: Warn = noWarn,
-): Promise<SyncResult | undefined> {
-	if (opts.nuclear) {
+): Promise<SyncResult> {
+	if (!opts.nuclear) return syncWorkdir(cwd, report, warn);
+	const { root, config, docs } = await openRepo(cwd, { online: true });
+	try {
 		report("Recreating documents");
-		await nuclearizeRepo(cwd, warn);
-		report("Publishing to sync server");
-		const published = await publishCurrentTree(cwd);
-		return published && { ...published, conflicts: [] };
-	}
-	return await syncWorkdir(cwd, report, warn);
-}
-
-/**
- * Open an online repo, subscribe the root folder and every file leaf so the
- * network adapter announces them to peers, then wait for the local heads to
- * settle. No decode/diff/encode — used after nuclearizeRepo, where every doc
- * is freshly created locally and the server has nothing to merge in.
- */
-async function publishCurrentTree(cwd: string): Promise<SyncSnapshot | undefined> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-	dlog("publish root=%s", root);
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: false });
-	const connWait = waitForConnection(repo, config.backend);
-	try {
+		await nuclearize(docs, root, config, warn);
+		if (docs.online) report("Publishing to sync server");
+		await docs.sync();
 		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const tree = await shape.decode({ repo, root: folderHandle });
-		// Touch every leaf so the network adapter knows to push it.
-		for (const [, fileUrl] of flattenLeaves(tree)) {
-			await repo.find<UnixFileEntry>(fileUrl);
-		}
-		stampLastSyncAt(folderHandle);
-		const sync = await waitForServerSync(repo, folderHandle, config.backend, {
-			idleMs: 1500,
-			maxMs: 15000,
-		});
-		await attachConnectMs(sync, connWait);
-		dlog("publish complete synced=%s", sync.synced);
-		return sync;
+		await writeLastSync(root, await recordOf(docs, await readSaved(docs, shape, config.rootUrl)));
+		return { ...(await summarize(docs, config.rootUrl)), conflicts: [] };
 	} finally {
-		await safeShutdown(repo);
+		await docs.close();
 	}
 }
 
 /**
- * Re-create every UnixFileEntry doc this repo references with a fresh URL,
- * then rewrite the existing folder doc's leaves to point at the new file
- * URLs. The folder doc URL itself is preserved so anyone holding it keeps
- * tracking this repo. Offline; the next sync publishes the new file docs
- * and the rewritten folder doc to the server.
- *
- * The previous file-doc URLs are orphaned from this repo's perspective.
- * Anyone holding one of those URLs directly continues to work from it;
- * this client just stops referencing them.
+ * Point the root doc (same URL) at freshly created copies of every file doc.
+ * Anyone holding an old file URL keeps it; this repo stops referencing it.
  */
-export async function nuclearizeRepo(
-	cwd: string,
-	warn: Warn = noWarn,
-): Promise<void> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-	dlog("nuclear root=%s rootUrl=%s", root, config.rootUrl);
-	const isArtifactPath = await resolveIsArtifact(
-		root,
-		config.artifactDirectories,
-		warn,
-	);
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
+export async function nuclearizeRepo(cwd: string, warn: Warn = noWarn): Promise<void> {
+	const { root, config, docs } = await openRepo(cwd);
 	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-
-		const title = path.basename(root) || undefined;
-		const oldTree = await shape.decode({ repo, root: folderHandle });
-
-		// For each leaf: read content, create a fresh UnixFileEntry doc.
-		const newTree = newDir();
-		for (const [posixPath, fileUrl] of flattenLeaves(oldTree)) {
-			const bare = stripHeads(fileUrl);
-			const oldFileHandle = await repo.find<UnixFileEntry>(bare);
-			const oldDoc = oldFileHandle.doc();
-			const newFileHandle = repo.create<UnixFileEntry>({
-				"@patchwork": { type: "file" },
-				name: oldDoc.name,
-				extension: oldDoc.extension,
-				mimeType: oldDoc.mimeType,
-				content: oldDoc.content,
-			});
-			let finalUrl: AutomergeUrl = newFileHandle.url;
-			if (isArtifactPath(posixPath)) {
-				finalUrl = pinUrl(newFileHandle);
-			}
-			setFileAt(newTree, posixPath.split("/").filter(Boolean), finalUrl);
-		}
-
-		// Mutate the existing folder doc in place — same URL, new file leaves.
-		await shape.encode({
-			repo,
-			tree: newTree,
-			previousRoot: folderHandle,
-			title,
-			isArtifactDir: isArtifactPath,
-		});
+		await nuclearize(docs, root, config, warn);
 	} finally {
-		await safeShutdown(repo);
+		await docs.close();
 	}
 }
 
+async function nuclearize(docs: Docs, root: string, config: PushworkConfig, warn: Warn) {
+	const isArtifact = await resolveIsArtifact(root, config.artifactDirectories, warn);
+	const shape = await resolveShape(config.shape);
+	const saved = await shape.decode({ docs, root: config.rootUrl });
+	await shape.encode({
+		docs,
+		files: bytesOf(saved),
+		previousRoot: config.rootUrl,
+		title: path.basename(root) || undefined,
+		isArtifact,
+		fresh: true,
+	});
+}
+
+/**
+ * `pushwork save`: write the working tree into the local replica without
+ * contacting the server. Each changed file is diffed against the replica and
+ * applied as an Automerge edit, so the next sync merges it with whatever the
+ * server has as a concurrent CRDT edit (not three-way: there is no server
+ * copy to compare against offline).
+ */
 export async function save(
 	cwd: string,
 	report: Reporter = noReport,
 	warn: Warn = noWarn,
 ): Promise<void> {
-	await saveWorkdir(cwd, report, warn);
+	const { root, config, docs } = await openRepo(cwd);
+	dlog("save root=%s", root);
+	try {
+		const isArtifact = await resolveIsArtifact(root, config.artifactDirectories, warn);
+		const shape = await resolveShape(config.shape);
+		const saved = await readSaved(docs, shape, config.rootUrl);
+		report("Scanning working tree");
+		const fsFiles = await walk(root);
+		report("Writing documents");
+		const moved = await findMoves(root, saved, fsFiles);
+		await writeFiles(docs, shape, fsFiles, saved, isArtifact, { previousRoot: config.rootUrl, moved });
+		const files = await readSaved(docs, shape, config.rootUrl);
+		await materialize(root, files);
+		await writeLastSync(root, await recordOf(docs, files));
+	} finally {
+		await docs.close();
+	}
 }
 
-/** A sync's result: the server verdict, plus the paths left in conflict. */
-export type SyncResult = SyncSnapshot & { conflicts: string[] };
+/**
+ * `pushwork sync`: pull first, then write each locally changed file as a
+ * three-way decision against the server's current copy (merge.ts), so the
+ * CRDT is never asked to merge two edits made up from whole-file snapshots.
+ *
+ * 1. base = the files as last written to disk (last-sync.json); ours = the disk.
+ * 2. Pull the folder docs, then every file that changed locally.
+ * 3. Per changed path: keep the server's copy, write ours, delete, write a
+ *    line merge, or (both changed the same lines) leave the server alone and
+ *    put conflict markers on disk.
+ * 4. Apply those edits to the folder as it is now, push, then check each
+ *    written file came back as written before writing the result to disk.
+ *
+ * A file holding pushwork's conflict markers is not synced until they're gone.
+ */
+async function syncWorkdir(cwd: string, report: Reporter, warn: Warn): Promise<SyncResult> {
+	const { root, config, docs } = await openRepo(cwd, { online: true });
+	dlog("sync root=%s online=%s", root, docs.online);
+	try {
+		const isArtifact = await resolveIsArtifact(root, config.artifactDirectories, warn);
+		const shape = await resolveShape(config.shape);
+		const rootUrl = config.rootUrl;
 
-const CONFLICTS_FILE = "conflicts.json";
+		// The replica before anything is pulled: the base when there's no record.
+		const saved = await readSaved(docs, shape, rootUrl);
+		const previousRecord = await readLastSync(root);
+		const base = previousRecord ? await readBase(docs, previousRecord, saved) : bytesOf(saved);
+		report("Scanning working tree");
+		const fsFiles = await walk(root);
+
+		// Paths still holding conflict markers from an earlier sync are held back.
+		const held = new Set<string>();
+		for (const p of await readConflicts(root)) {
+			const disk = fsFiles.get(p);
+			if (disk && hasConflictMarkers(textDecoder.decode(disk))) {
+				held.add(p);
+				warn(`${p}: still has conflict markers, so it was not synced`);
+			}
+		}
+		const touched = new Set<string>();
+		for (const [p, bytes] of fsFiles) {
+			if (!held.has(p) && !byteEq(base.get(p), bytes)) touched.add(p);
+		}
+		for (const p of base.keys()) if (!fsFiles.has(p)) touched.add(p);
+		dlog("sync: %d paths changed locally, %d held", touched.size, held.size);
+
+		// Every decision is made against the server's copy, so it must be
+		// confirmed pulled: the folder docs first, then each changed file. A
+		// path whose server copy isn't confirmed is left as it is on disk and
+		// in the record, so the next sync sees it changed again.
+		const deferred = new Set<string>();
+		const defer = (paths: Iterable<string>) => {
+			for (const p of paths) {
+				touched.delete(p);
+				deferred.add(p);
+			}
+		};
+		const theirs = new Map<string, { url?: AutomergeUrl; bytes: Uint8Array; text: boolean }>();
+		if (touched.size > 0 && !docs.online) {
+			warn(`offline, so ${plural(touched.size, "local change")} wasn't synced; \`pushwork save\` keeps it locally`);
+			defer([...touched]);
+		} else if (touched.size > 0) {
+			report("Pulling from the server");
+			const fileUrls = new Set([...saved.values()].flatMap((f) => (f.url ? [stripHeads(f.url)] : [])));
+			await docs.sync(docs.urls().filter((u) => !fileUrls.has(u)));
+			if (!docs.pulled(rootUrl)) {
+				warn(`couldn't confirm the server's copy of the folder, so ${plural(touched.size, "local change")} wasn't synced; try again`);
+				defer([...touched]);
+			}
+			const server = await readSaved(docs, shape, rootUrl);
+			const wanted = [...touched].filter((p) => server.has(p));
+			const urls = wanted.flatMap((p) => {
+				const url = server.get(p)!.url;
+				return url ? [stripHeads(url)] : [];
+			});
+			if (urls.length > 0) await docs.sync(urls);
+			for (const p of wanted) {
+				const { url, bytes } = server.get(p)!;
+				if (!url) {
+					theirs.set(p, { bytes, text: true });
+					continue;
+				}
+				if (!docs.pulled(stripHeads(url))) {
+					warn(`${p}: couldn't confirm the server's copy, so it was not synced; try again`);
+					defer([p]);
+					continue;
+				}
+				const { bytes: now, entry } = readFileEntry(await docs.find(url));
+				theirs.set(p, { url, bytes: now, text: typeof entry.content === "string" });
+			}
+		}
+
+		report("Merging local changes");
+		const conflicts: string[] = [];
+		const conflictBase: LastSync = new Map();
+		const wrote = new Map<string, Uint8Array>();
+		// This sync's changes to the folder: a path's new bytes, or null to remove it.
+		const edits = new Map<string, Uint8Array | null>();
+		for (const p of [...touched].sort()) {
+			const ours = fsFiles.get(p);
+			const server = theirs.get(p);
+			const text =
+				!isArtifact(p) &&
+				(server ? server.text : true) &&
+				(ours ? typeof makeFileEntry(p, ours, false).content === "string" : true);
+			const d = decide(base.get(p), ours, server?.bytes, text);
+			dlog("sync decide %s: %s", p, d.kind);
+			if ("note" in d && d.note) warn(`${p}: ${d.note}`);
+			if (d.kind === "delete") {
+				edits.set(p, null);
+			} else if (d.kind === "write") {
+				edits.set(p, d.bytes);
+				wrote.set(p, d.bytes);
+			} else if (d.kind === "conflict") {
+				conflicts.push(p);
+				// The next sync compares the resolution with the server's copy as it was here.
+				if (server?.url) {
+					conflictBase.set(p, { url: stripHeads(server.url), heads: encodeHeads(await docs.heads(server.url)) });
+				}
+				await writeFileAtomic(path.join(root, fromPosix(p)), d.disk);
+			}
+		}
+
+		// Apply only those edits, to the folder as it is now: a path another
+		// peer added since the pull is not ours to drop. Each write is computed
+		// against the server's copy, which the pull just brought in.
+		if (edits.size > 0) {
+			const current = bytesOf(await readSaved(docs, shape, rootUrl));
+			for (const [p, bytes] of edits) {
+				if (bytes === null) current.delete(p);
+				else current.set(p, bytes);
+			}
+			const moved = new Map(
+				[...(await findMoves(root, saved, fsFiles))].filter(([to, from]) => edits.has(to) && !current.has(from)),
+			);
+			await shape.encode({ docs, files: current, previousRoot: rootUrl, isArtifact, moved });
+		}
+
+		if (docs.online) {
+			report("Syncing with server");
+			await docs.sync();
+			if ([...fsFiles.keys()].some(isArtifact)) {
+				const repinned = await refreshPins(docs, rootUrl, shape, isArtifact);
+				if (repinned.length) await docs.sync(repinned);
+			}
+		}
+		const final = await readSaved(docs, shape, rootUrl);
+		const unsynced = docs.report().unsynced.length;
+		if (docs.online && unsynced > 0) {
+			warn(`${plural(unsynced, "document")} didn't finish syncing; the next sync brings them`);
+		}
+
+		// Each file we wrote should read back as written. One that doesn't
+		// was also changed on the server between our pull and our push, so
+		// Automerge merged the two edits: say so, since nobody has looked at it.
+		for (const [p, bytes] of wrote) {
+			const now = final.get(p)?.bytes;
+			if (now && !byteEq(now, bytes)) {
+				warn(`${p}: also changed on the server during this sync; the file now holds both edits merged character by character, so check it`);
+			}
+		}
+
+		report(conflicts.length > 0 ? "Writing changes (conflicts left on disk)" : "Writing changes");
+		const keep = new Set([...held, ...deferred, ...conflicts]);
+		await materialize(root, final, keep);
+		const record = await recordOf(docs, final);
+		for (const p of keep) record.delete(p);
+		for (const [p, entry] of conflictBase) record.set(p, entry);
+		for (const p of [...held, ...deferred]) {
+			const previous = previousRecord?.get(p);
+			if (previous) record.set(p, previous);
+		}
+		await writeLastSync(root, record);
+		const unresolved = [...held, ...conflicts].sort();
+		await writeConflicts(root, unresolved);
+		dlog("sync complete conflicts=%d", unresolved.length);
+		return { ...(await summarize(docs, rootUrl)), conflicts: unresolved };
+	} finally {
+		await docs.close();
+	}
+}
+
 const textDecoder = new TextDecoder();
+
+/**
+ * What the working tree was last written from: each path's file doc and the
+ * heads (bs58, as in URLs) of the version put on disk. Kept in
+ * `.pushwork/last-sync.json` by every command that writes the tree (init,
+ * clone, sync, save, cut), and read by sync as the base of its three-way merge.
+ *
+ * The replica can't serve as the base: it can hold changes newer than the
+ * disk, and a base newer than the disk reads as a local edit that undoes them.
+ */
+type LastSync = Map<string, { url: AutomergeUrl; heads: string[] }>;
+const LAST_SYNC_FILE = "last-sync.json";
+const CONFLICTS_FILE = "conflicts.json";
+
+async function recordOf(docs: Docs, files: Files): Promise<LastSync> {
+	const record: LastSync = new Map();
+	for (const [p, { url }] of files) {
+		if (url) record.set(p, { url: stripHeads(url), heads: encodeHeads(await docs.heads(url)) });
+	}
+	return record;
+}
+
+async function writeLastSync(root: string, record: LastSync): Promise<void> {
+	const out: Record<string, { url: string; heads: string[] }> = {};
+	for (const p of [...record.keys()].sort()) out[p] = record.get(p)!;
+	await writeFileAtomic(
+		path.join(pushworkDir(root), LAST_SYNC_FILE),
+		new TextEncoder().encode(JSON.stringify(out, null, 1) + "\n"),
+	);
+}
+
+async function readLastSync(root: string): Promise<LastSync | undefined> {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(await fs.readFile(path.join(pushworkDir(root), LAST_SYNC_FILE), "utf8"));
+	} catch {
+		return undefined;
+	}
+	const record: LastSync = new Map();
+	for (const [p, v] of Object.entries(parsed as Record<string, { url?: unknown; heads?: unknown }>)) {
+		if (isValidAutomergeUrl(v?.url) && Array.isArray(v.heads) && v.heads.every((h) => typeof h === "string")) {
+			record.set(p, { url: v.url, heads: v.heads });
+		}
+	}
+	return record;
+}
+
+/**
+ * The base of sync's three-way merge: each recorded file's doc at its
+ * recorded heads, so whatever the replica has received since doesn't count.
+ * A path the record can't be read for (no entry, or a doc without those heads)
+ * falls back to the replica's copy.
+ */
+async function readBase(docs: Docs, record: LastSync, replica: Files): Promise<Map<string, Uint8Array>> {
+	const base = new Map<string, Uint8Array>();
+	for (const [p, { bytes }] of replica) if (!record.has(p)) base.set(p, bytes);
+	await Promise.all(
+		[...record].map(async ([p, { url, heads }]) => {
+			try {
+				base.set(p, readFileEntry(await docs.find(`${url}#${heads.join("|")}` as AutomergeUrl)).bytes);
+			} catch (e) {
+				dlog("base %s from the replica: %s", p, e instanceof Error ? e.message : e);
+				const fallback = replica.get(p)?.bytes;
+				if (fallback) base.set(p, fallback);
+			}
+		}),
+	);
+	return base;
+}
 
 async function readConflicts(root: string): Promise<string[]> {
 	try {
@@ -709,549 +834,139 @@ async function writeConflicts(root: string, paths: string[]): Promise<void> {
 	await writeFileAtomic(file, new TextEncoder().encode(JSON.stringify([...paths].sort(), null, 2) + "\n"));
 }
 
-/**
- * What the working tree was last written from: each path's file doc and
- * the heads of the version put on disk. Kept in `.pushwork/last-sync.json`
- * by every command that writes the tree (clone, sync, save, cut), and read
- * by sync as the base of its three-way merge (merge.ts).
- *
- * The replica can't serve as the base: changes keep arriving after the tree
- * is written (a file doc that syncs late), and a base newer than the disk
- * reads as a local edit that undoes them.
- */
-type LastSync = Map<string, { url: AutomergeUrl; heads: UrlHeads }>;
-const LAST_SYNC_FILE = "last-sync.json";
-
-async function writeLastSync(root: string, record: LastSync): Promise<void> {
-	const out: Record<string, { url: string; heads: string[] }> = {};
-	for (const p of [...record.keys()].sort()) {
-		const { url, heads } = record.get(p)!;
-		out[p] = { url, heads: [...heads] };
-	}
-	await writeFileAtomic(
-		path.join(pushworkDir(root), LAST_SYNC_FILE),
-		new TextEncoder().encode(JSON.stringify(out, null, 1) + "\n"),
-	);
-}
-
-async function readLastSyncRecord(root: string): Promise<LastSync | undefined> {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(await fs.readFile(path.join(pushworkDir(root), LAST_SYNC_FILE), "utf8"));
-	} catch {
-		return undefined;
-	}
-	const record: LastSync = new Map();
-	for (const [p, v] of Object.entries(parsed as Record<string, { url: AutomergeUrl; heads: UrlHeads }>)) {
-		if (v && isValidAutomergeUrl(v.url) && Array.isArray(v.heads)) record.set(p, { url: v.url, heads: v.heads });
-	}
-	return record;
-}
-
-/**
- * The base of sync's three-way merge: the files as last written to disk.
- * Read from the record, each doc viewed at its recorded heads, so it doesn't
- * matter what the replica has received since (it can be read in the online
- * repo). A checkout synced before records existed has none: then the base is
- * the replica, read offline before connecting.
- */
-async function readBase(repo: Repo, record: LastSync): Promise<Map<string, Uint8Array>> {
-	const base = new Map<string, Uint8Array>();
-	await Promise.all(
-		[...record].map(async ([p, { url, heads }]) => {
-			const handle = await repo.find<UnixFileEntry>(url);
-			// Usually the doc hasn't moved since; only a doc that has needs a view.
-			const now = handle.heads();
-			const unmoved = now.length === heads.length && now.every((h) => heads.includes(h));
-			base.set(p, contentToBytes((unmoved ? handle : handle.view(heads)).doc().content));
-		}),
-	);
-	return base;
-}
-
-async function readReplicaBase(root: string, config: PushworkConfig): Promise<Map<string, Uint8Array>> {
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
-	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const files = await readFileBytes(repo, await shape.decode({ repo, root: folderHandle }));
-		return new Map([...files].map(([p, { bytes }]) => [p, bytes]));
-	} finally {
-		await safeShutdown(repo);
-	}
-}
-
-/**
- * `pushwork sync`: pull first, then write each locally changed file as a
- * three-way decision against the server's current copy (merge.ts), so the
- * CRDT is never asked to merge two edits made up from whole-file snapshots.
- *
- * 1. base = the replica as of the last sync (offline read); ours = the disk.
- * 2. Connect and pull the folder and every file that changed locally.
- * 3. Per changed path: keep the server's copy, write ours, delete, write a
- *    line merge, or (both changed the same lines) leave the server alone and
- *    put conflict markers on disk.
- * 4. Push, then check each written file came back as written before writing
- *    the result to disk; one that changed underneath is left on disk as is.
- *
- * A file holding pushwork's conflict markers is not synced until they're gone.
- */
-async function syncWorkdir(
-	cwd: string,
-	report: Reporter,
-	warn: Warn,
-): Promise<SyncResult> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-	dlog("sync root=%s", root);
-	const isArtifactPath = await resolveIsArtifact(root, config.artifactDirectories, warn);
-
-	const previousRecord = await readLastSyncRecord(root);
-	const replicaBase = previousRecord ? undefined : await readReplicaBase(root, config);
-	report("Scanning working tree");
-	const fsFiles = await walkDir(root, await loadIgnore(root));
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: false });
-	const connWait = waitForConnection(repo, config.backend);
-	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const base = previousRecord ? await readBase(repo, previousRecord) : replicaBase!;
-
-		// Paths still holding conflict markers from an earlier sync are held back.
-		const held = new Set<string>();
-		for (const p of await readConflicts(root)) {
-			const disk = fsFiles.get(p);
-			if (disk && hasConflictMarkers(textDecoder.decode(disk))) {
-				held.add(p);
-				warn(`${p}: still has conflict markers, so it was not synced`);
-			}
-		}
-		// Changed paths whose server copy couldn't be confirmed: left as they
-		// are on disk and in the record, so the next sync sees them changed again.
-		const deferred = new Set<string>();
-		const touched = new Set<string>();
-		for (const [p, bytes] of fsFiles) {
-			if (!held.has(p) && !byteEq(base.get(p), bytes)) touched.add(p);
-		}
-		for (const p of base.keys()) if (!fsFiles.has(p)) touched.add(p);
-		dlog("sync: %d paths changed locally, %d held", touched.size, held.size);
-
-		// Every decision is made against the server's copy, so it must be
-		// confirmed pulled: the folder first, then each changed file. A path
-		// whose server copy isn't confirmed is held back this time.
-		const theirs = new Map<string, { handle: DocHandle<UnixFileEntry>; bytes: Uint8Array; text: boolean }>();
-		let theirsTree = await shape.decode({ repo, root: folderHandle });
-		if (touched.size > 0) {
-			report("Pulling from the server");
-			const folder = await waitForServerSync(repo, folderHandle, config.backend, { idleMs: 1500, maxMs: 15000 });
-			if (config.backend === "subduction" && !folder.synced && !folder.pending) {
-				for (const p of touched) deferred.add(p);
-				warn(`couldn't confirm the server's copy of the folder, so ${touched.size} local change(s) were not synced; try again`);
-				touched.clear();
-			}
-			theirsTree = await shape.decode({ repo, root: folderHandle });
-			const leaves = flattenLeaves(theirsTree);
-			const wanted = [...touched].filter((p) => leaves.has(p));
-			const handles = await Promise.all(wanted.map((p) => repo.find<UnixFileEntry>(stripHeads(leaves.get(p)!))));
-			const pulled = await waitForPulled(repo, handles, config.backend, { maxMs: 15000 });
-			wanted.forEach((p, i) => {
-				const handle = handles[i];
-				if (!pulled.has(handle)) {
-					touched.delete(p);
-					deferred.add(p);
-					warn(`${p}: couldn't confirm the server's copy, so it was not synced; try again`);
-					return;
-				}
-				const content = handle.doc().content;
-				theirs.set(p, { handle, bytes: contentToBytes(content), text: typeof content === "string" });
-			});
-		}
-
-		report("Merging local changes");
-		const keepOnDisk = new Set([...held, ...deferred]);
-		const conflicts: string[] = [];
-		const conflictBase: LastSync = new Map();
-		const wrote = new Map<string, Uint8Array>();
-		// This sync's changes to the folder: a path's new file URL, or null to remove it.
-		const edits = new Map<string, AutomergeUrl | null>();
-		for (const p of [...touched].sort()) {
-			const isArtifact = isArtifactPath(p);
-			const ours = fsFiles.get(p);
-			const server = theirs.get(p);
-			const text =
-				!isArtifact &&
-				(server ? server.text : true) &&
-				(ours ? typeof makeFileEntry(p, ours, false).content === "string" : true);
-			const d = decide(base.get(p), ours, server?.bytes, text);
-			dlog("sync decide %s: %s", p, d.kind);
-			if ("note" in d && d.note) warn(`${p}: ${d.note}`);
-			if (d.kind === "delete") {
-				edits.set(p, null);
-			} else if (d.kind === "write") {
-				const fresh = makeFileEntry(p, d.bytes, isArtifact);
-				let handle: DocHandle<UnixFileEntry>;
-				if (server) {
-					handle = server.handle;
-					applyFileEntry(handle, fresh);
-				} else {
-					handle = repo.create<UnixFileEntry>(fresh);
-				}
-				edits.set(p, isArtifact ? pinUrl(handle) : handle.url);
-				wrote.set(p, d.bytes);
-			} else if (d.kind === "conflict") {
-				conflicts.push(p);
-				keepOnDisk.add(p);
-				// The next sync compares the resolution with the server's copy as it was here.
-				conflictBase.set(p, { url: stripHeads(server!.handle.url), heads: server!.handle.heads() });
-				await writeFileAtomic(path.join(root, fromPosix(p)), d.disk);
-			}
-		}
-
-		// Apply only those edits, to the folder as it is now: a path another
-		// peer added since the pull is not ours to drop.
-		const currentTree = await shape.decode({ repo, root: folderHandle });
-		const current = flattenLeaves(currentTree);
-		for (const [p, url] of edits) {
-			if (url === null) current.delete(p);
-			else current.set(p, url);
-		}
-		const newTree = newDir();
-		for (const [p, url] of current) setFileAt(newTree, p.split("/").filter(Boolean), url);
-		if (!sameTree(currentTree, newTree)) {
-			await shape.encode({ repo, tree: newTree, previousRoot: folderHandle, isArtifactDir: isArtifactPath });
-		}
-
-		report("Syncing with peers");
-		const hasArtifacts = [...current.keys()].some(isArtifactPath);
-		let refreshed = false;
-		if (hasArtifacts) {
-			await waitForServerSync(repo, folderHandle, config.backend, { idleMs: 1500, maxMs: 15000 });
-			refreshed = await refreshFolderPins(repo, folderHandle, shape, isArtifactPath);
-		}
-		stampLastSyncAt(folderHandle);
-		const sync = await waitForServerSync(repo, folderHandle, config.backend, {
-			idleMs: 1500,
-			maxMs: refreshed ? 10000 : hasArtifacts ? 5000 : 15000,
-		});
-
-		const finalTree = await shape.decode({ repo, root: folderHandle });
-		const finalLeaves = flattenLeaves(finalTree);
-
-		// Pull every file before writing the tree, not only the folder: a
-		// file another checkout changed must reach the disk in this sync.
-		// Advisory: a file that hasn't arrived is written next sync. The
-		// last-sync record keeps the disk and the base in step either way.
-		report("Pulling files");
-		const handles = await Promise.all(
-			[...finalLeaves.values()].map((url) => repo.find<UnixFileEntry>(stripHeads(url))),
-		);
-		const pulled = await waitForPulled(repo, handles, config.backend);
-		if (pulled.size < handles.length) {
-			warn(`${handles.length - pulled.size} of ${handles.length} files hadn't finished arriving; the next sync brings them`);
-		}
-
-		// Each file we wrote should read back as written. One that doesn't
-		// was also changed on the server between our pull and our push, so
-		// Automerge merged the two edits: say so, since nobody has looked at it.
-		for (const [p, bytes] of wrote) {
-			const url = finalLeaves.get(p);
-			if (!url) continue;
-			const now = contentToBytes((await repo.find<UnixFileEntry>(stripHeads(url))).doc().content);
-			if (!byteEq(now, bytes)) {
-				warn(`${p}: also changed on the server during this sync; the file now holds both edits merged character by character, so check it`);
-			}
-		}
-
-		if (conflicts.length > 0) report("Writing changes (conflicts left on disk)");
-		else report("Writing changes");
-		const record = await materializeTree(repo, root, finalTree, keepOnDisk);
-		for (const [p, entry] of conflictBase) record.set(p, entry);
-		for (const p of [...held, ...deferred]) {
-			const previous = previousRecord?.get(p);
-			if (previous) record.set(p, previous);
-		}
-		await writeLastSync(root, record);
-		const unresolved = [...held, ...conflicts].sort();
-		await writeConflicts(root, unresolved);
-		await attachConnectMs(sync, connWait);
-		dlog("sync complete synced=%s conflicts=%d", sync.synced, unresolved.length);
-		return { ...sync, conflicts: unresolved };
-	} finally {
-		await safeShutdown(repo);
-	}
-}
-
-/**
- * `pushwork save`: write the working tree into the local replica without
- * contacting the server. Each changed file is diffed against the replica and
- * applied as an Automerge edit, so the next sync merges it with whatever the
- * server has as a concurrent CRDT edit (not three-way: there is no server
- * copy to compare against offline).
- */
-async function saveWorkdir(cwd: string, report: Reporter, warn: Warn): Promise<void> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-	dlog("save root=%s", root);
-	const isArtifactPath = await resolveIsArtifact(root, config.artifactDirectories, warn);
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
-	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const previousTree = await shape.decode({ repo, root: folderHandle });
-		const previousFiles = await readFileBytes(repo, previousTree);
-
-		report("Scanning working tree");
-		const fsFiles = await walkDir(root, await loadIgnore(root));
-
-		report("Writing documents");
-		const newTree = await pushFiles(repo, fsFiles, previousFiles, isArtifactPath);
-		if (!sameTree(previousTree, newTree)) {
-			await shape.encode({ repo, tree: newTree, previousRoot: folderHandle, isArtifactDir: isArtifactPath });
-		}
-		await writeLastSync(root, await materializeTree(repo, root, await shape.decode({ repo, root: folderHandle })));
-	} finally {
-		await safeShutdown(repo);
-	}
-}
-
 export type HeadsEntry = {
-	path: string; // "/" for the root folder doc, posix file path otherwise
+	path: string; // "/" for the root doc, posix file path otherwise
 	url: AutomergeUrl;
 	heads: string[];
 };
 
 /**
- * List the current Automerge heads for the root folder doc and every file
- * leaf it references. Offline; never contacts a sync server.
- *
- * `pathspec` filters results: exact match, or prefix match against a folder
- * (e.g. "src" or "src/" matches "src/index.ts"). Pass "/" to show only the
- * root folder doc.
+ * Heads of the root doc and every file leaf. Offline. `pathspec` matches a
+ * path exactly or as a folder prefix; "/" shows only the root doc.
  */
-export async function heads(
-	cwd: string,
-	pathspec?: string,
-): Promise<HeadsEntry[]> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
+export async function heads(cwd: string, pathspec?: string): Promise<HeadsEntry[]> {
+	const { config, docs, files, close } = await loadSavedTree(cwd);
 	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const tree = await shape.decode({ repo, root: folderHandle });
-
-		const out: HeadsEntry[] = [];
-		const matches = (p: string) => matchesPathspec(p, pathspec);
-
-		if (matches("/")) {
-			out.push({
-				path: "/",
-				url: config.rootUrl,
-				heads: folderHandle.heads() ?? [],
-			});
-		}
-
-		for (const [posixPath, fileUrl] of flattenLeaves(tree)) {
-			if (!matches(posixPath)) continue;
-			const handle = await repo.find<UnixFileEntry>(fileUrl);
-			out.push({
-				path: posixPath,
-				url: fileUrl,
-				heads: handle.heads() ?? [],
-			});
-		}
-
-		out.sort((a, b) => a.path.localeCompare(b.path));
-		return out;
+		const entries: HeadsEntry[] = [];
+		const add = async (p: string, url: AutomergeUrl) => {
+			if (matchesPathspec(p, pathspec)) {
+				entries.push({ path: p, url, heads: encodeHeads(await docs.heads(url)) });
+			}
+		};
+		await add("/", config.rootUrl);
+		for (const [p, { url }] of files) if (url) await add(p, url);
+		return entries.sort((a, b) => a.path.localeCompare(b.path));
 	} finally {
-		await safeShutdown(repo);
+		await close();
 	}
 }
 
-function matchesPathspec(path: string, spec?: string): boolean {
+function matchesPathspec(p: string, spec?: string): boolean {
 	if (!spec) return true;
-	if (spec === "/") return path === "/";
-	const trimmed = spec.endsWith("/") ? spec.slice(0, -1) : spec;
-	if (path === trimmed) return true;
-	return path.startsWith(trimmed + "/");
+	if (spec === "/") return p === "/";
+	const trimmed = spec.replace(/\/$/, "");
+	return p === trimmed || p.startsWith(trimmed + "/");
+}
+
+// Working-tree changes against the saved tree. Offline.
+async function workdirChanges(cwd: string) {
+	const saved = await loadSavedTree(cwd);
+	try {
+		const current = await walk(saved.root);
+		const moved = await findMoves(saved.root, saved.files, current);
+		return { ...saved, changes: changes(saved.files, current, moved) };
+	} catch (e) {
+		await saved.close();
+		throw e;
+	}
 }
 
 export async function status(cwd: string): Promise<{ diff: Diff }> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
-	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const previousTree = await shape.decode({ repo, root: folderHandle });
-		const previousFiles = await readFileBytes(repo, previousTree);
-
-		const ig = await loadIgnore(root);
-		const fsFiles = await walkDir(root, ig);
-
-		const diff = computeDiff(previousFiles, fsFiles);
-		return { diff };
-	} finally {
-		await safeShutdown(repo);
-	}
+	const { changes, close } = await workdirChanges(cwd);
+	await close();
+	const of = (kind: Change["kind"]) => changes.filter((c) => c.kind === kind);
+	const paths = (kind: Change["kind"]) => of(kind).map((c) => c.path);
+	return {
+		diff: {
+			added: paths("added"),
+			modified: paths("modified"),
+			deleted: paths("deleted"),
+			renamed: of("renamed").map((c) => ({ from: c.from!, to: c.path })),
+		},
+	};
 }
 
-export async function diff(
-	cwd: string,
-	limitToPath?: string,
-): Promise<Array<{ path: string; kind: "added" | "modified" | "deleted"; before?: Uint8Array; after?: Uint8Array }>> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
-	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const previousTree = await shape.decode({ repo, root: folderHandle });
-		const previousFiles = await readFileBytes(repo, previousTree);
-
-		const ig = await loadIgnore(root);
-		const fsFiles = await walkDir(root, ig);
-
-		const out: Array<{ path: string; kind: "added" | "modified" | "deleted"; before?: Uint8Array; after?: Uint8Array }> = [];
-		for (const [p, bytes] of fsFiles) {
-			if (limitToPath && p !== limitToPath) continue;
-			const prev = previousFiles.get(p);
-			if (!prev) {
-				out.push({ path: p, kind: "added", after: bytes });
-			} else if (!byteEq(prev.bytes, bytes)) {
-				out.push({ path: p, kind: "modified", before: prev.bytes, after: bytes });
-			}
-		}
-		for (const [p, prev] of previousFiles) {
-			if (limitToPath && p !== limitToPath) continue;
-			if (!fsFiles.has(p)) out.push({ path: p, kind: "deleted", before: prev.bytes });
-		}
-		return out;
-	} finally {
-		await safeShutdown(repo);
-	}
+export async function diff(cwd: string, limitToPath?: string): Promise<Change[]> {
+	const { changes, close } = await workdirChanges(cwd);
+	await close();
+	return limitToPath ? changes.filter((c) => c.path === limitToPath || c.from === limitToPath) : changes;
 }
 
 /**
- * Capture the working tree's changes against the saved state into a local
- * snarf, then reset the working tree to the saved state. Snarfs live in
- * `.pushwork/snarf/` and are never synced.
+ * Save the working tree's changes into a local snarf (`.pushwork/snarf/`,
+ * never synced), then reset the working tree to the saved state.
  */
 export async function cutWorkdir(
 	cwd: string,
 	opts: { name?: string } = {},
 ): Promise<{ id: number; entries: number }> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-	dlog("cut root=%s name=%s", root, opts.name ?? "(unnamed)");
-
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
+	const { root, docs, files, changes, close } = await workdirChanges(cwd);
 	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const previousTree = await shape.decode({ repo, root: folderHandle });
-		const previousFiles = await readFileBytes(repo, previousTree);
-
-		const ig = await loadIgnore(root);
-		const fsFiles = await walkDir(root, ig);
-
-		const entries: SnarfEntry[] = [];
-		for (const [p, bytes] of fsFiles) {
-			const prev = previousFiles.get(p);
-			if (!prev) {
-				entries.push({ path: p, kind: "added", contentBase64: encodeBytes(bytes) });
-			} else if (!byteEq(prev.bytes, bytes)) {
-				entries.push({
-					path: p,
-					kind: "modified",
-					contentBase64: encodeBytes(bytes),
-				});
-			}
-		}
-		for (const [p] of previousFiles) {
-			if (!fsFiles.has(p)) entries.push({ path: p, kind: "deleted" });
-		}
-
-		if (entries.length === 0) {
-			throw new Error("nothing to cut: working tree clean");
-		}
-		entries.sort((a, b) => a.path.localeCompare(b.path));
-
+		if (changes.length === 0) throw new Error("nothing to cut: working tree clean");
 		const snarf = await appendSnarf(root, {
 			name: opts.name,
-			entries,
+			entries: changes.map((c) => ({
+				path: c.path,
+				kind: c.kind,
+				...(c.from ? { from: c.from } : {}),
+				...(c.after ? { contentBase64: encodeBytes(c.after) } : {}),
+			})),
 		});
-
-		// Reset working tree to the saved state.
-		await writeLastSync(root, await materializeTree(repo, root, previousTree));
-		dlog("cut complete id=%d entries=%d", snarf.id, entries.length);
-		return { id: snarf.id, entries: entries.length };
+		await materialize(root, files);
+		await writeLastSync(root, await recordOf(docs, files));
+		return { id: snarf.id, entries: changes.length };
 	} finally {
-		await safeShutdown(repo);
+		await close();
 	}
 }
 
 /**
- * Apply a snarf on top of the current working tree, then remove the snarf
- * entry. Refuses if the working tree has uncommitted changes (caller can
- * `pushwork save` or `pushwork cut` first).
+ * Apply a snarf on top of the working tree and remove it. Refuses when the
+ * working tree has unsaved changes.
  */
 export async function pasteSnarf(
 	cwd: string,
 	selector?: string,
 ): Promise<{ id: number; entries: number; name?: string }> {
-	const root = path.resolve(cwd);
-	const config = await readConfig(root);
-
-	// Check the working tree is clean against the saved state.
-	const repo = await openRepo(config.backend, storageDir(root), { offline: true });
-	try {
-		const shape = await resolveShape(config.shape);
-		const folderHandle = await repo.find<unknown>(config.rootUrl);
-		const previousTree = await shape.decode({ repo, root: folderHandle });
-		const previousFiles = await readFileBytes(repo, previousTree);
-		const ig = await loadIgnore(root);
-		const fsFiles = await walkDir(root, ig);
-		const dirty = computeDiff(previousFiles, fsFiles);
-		if (dirty.added.length || dirty.modified.length || dirty.deleted.length) {
-			throw new Error(
-				"refusing to paste: working tree has uncommitted changes. run `pushwork save` or `pushwork cut` first.",
-			);
-		}
-	} finally {
-		await safeShutdown(repo);
-	}
-
-	const snarf = await takeSnarf(root, selector);
-	if (!snarf) {
+	const { root, changes, close } = await workdirChanges(cwd);
+	await close();
+	if (changes.length > 0) {
 		throw new Error(
-			selector
-				? `no snarf matches "${selector}"`
-				: "nothing to paste: no snarfs",
+			"refusing to paste: working tree has uncommitted changes. run `pushwork save` or `pushwork cut` first.",
 		);
 	}
-
+	const snarf = await takeSnarf(root, selector);
+	if (!snarf) {
+		throw new Error(selector ? `no snarf matches "${selector}"` : "nothing to paste: no snarfs");
+	}
 	for (const entry of snarf.entries) {
-		const target = path.join(root, fromPosix(entry.path));
+		const rel = fromPosix(entry.path);
 		if (entry.kind === "deleted") {
-			try {
-				await fs.unlink(target);
-			} catch {
-				// already gone
-			}
-			await pruneEmptyDirs(root, path.dirname(fromPosix(entry.path)));
-		} else if (entry.contentBase64 != null) {
-			const bytes = decodeBytes(entry.contentBase64);
-			await writeFileAtomic(target, bytes);
+			await fs.rm(path.join(root, rel), { force: true });
+			await pruneEmptyDirs(root, path.dirname(rel));
+			continue;
+		}
+		// a rename is replayed with one, so the file takes its url xattr along
+		if (entry.kind === "renamed" && entry.from) {
+			const from = fromPosix(entry.from);
+			await fs.mkdir(path.dirname(path.join(root, rel)), { recursive: true });
+			await fs.rename(path.join(root, from), path.join(root, rel)).catch(() => {});
+			await pruneEmptyDirs(root, path.dirname(from));
+		}
+		if (entry.contentBase64 != null) {
+			await writeFileMkdir(path.join(root, rel), decodeBytes(entry.contentBase64));
 		}
 	}
-
-	dlog("paste complete id=%d entries=%d", snarf.id, snarf.entries.length);
 	return { id: snarf.id, name: snarf.name, entries: snarf.entries.length };
 }
 
@@ -1259,253 +974,114 @@ export async function showSnarfs(cwd: string): Promise<Snarf[]> {
 	return listSnarfs(path.resolve(cwd));
 }
 
-type Stamped = { lastSyncAt?: number };
+const normalizeDirs = (dirs: readonly string[]) => [
+	...new Set(dirs.map(normalizeArtifactDir).filter(Boolean)),
+];
 
-function stampLastSyncAt(handle: DocHandle<unknown>): void {
-	(handle as DocHandle<Stamped>).change((d: Stamped) => {
-		d.lastSyncAt = Date.now();
-	});
+const walk = async (root: string) => walkDir(root, await loadIgnore(root));
+
+// `moved` (new path to old, from findMoves) turns an added and a deleted file into a rename.
+function changes(saved: Files, current: FileTree, moved = new Map<string, string>()): Change[] {
+	const movedFrom = new Set(moved.values());
+	const out: Change[] = [];
+	for (const [p, after] of current) {
+		const from = moved.get(p);
+		const before = saved.get(from ?? p)?.bytes;
+		if (from) out.push({ path: p, kind: "renamed", from, before, after });
+		else if (!before) out.push({ path: p, kind: "added", after });
+		else if (!byteEq(before, after)) out.push({ path: p, kind: "modified", before, after });
+	}
+	for (const [p, { bytes }] of saved) {
+		if (!current.has(p) && !movedFrom.has(p)) out.push({ path: p, kind: "deleted", before: bytes });
+	}
+	return out.sort((a, b) => (a.path < b.path ? -1 : 1));
 }
 
-/**
- * Await the connection probe started at repo-open and stamp its measured connect
- * time (and any server peer id) onto the sync snapshot.
- */
-async function attachConnectMs(
-	sync: SyncSnapshot | undefined,
-	connWait: Promise<Connection> | undefined,
-): Promise<void> {
-	if (!connWait) return;
-	const conn = await connWait;
-	if (sync) {
-		sync.connectMs = conn.connectMs;
-		if (sync.serverPeerId == null) sync.serverPeerId = conn.serverPeerId;
+// Edited files change their doc in place, so file URLs stay stable.
+
+// An added file carrying the url of a file that's gone (`mv` keeps xattrs) was moved
+// there, and keeps its doc. A copy, whose original is still in place, gets a new one.
+async function findMoves(root: string, saved: Files, current: FileTree): Promise<Map<string, string>> {
+	const gone = new Map<string, string>();
+	for (const [p, { url }] of saved) if (url && !current.has(p)) gone.set(stripHeads(url), p);
+	const moved = new Map<string, string>();
+	if (gone.size === 0) return moved;
+	for (const p of [...current.keys()].sort()) {
+		if (saved.has(p)) continue;
+		const url = await readUrlAttr(root, p);
+		const from = url && gone.get(stripHeads(url));
+		if (!from) continue;
+		dlog("moved %s -> %s", from, p);
+		moved.set(p, from);
+		gone.delete(stripHeads(url));
 	}
+	return moved;
 }
 
-function normalizeDirs(dirs: readonly string[]): string[] {
-	const seen = new Set<string>();
-	const out: string[] = [];
-	for (const d of dirs) {
-		const norm = normalizeArtifactDir(d);
-		if (!norm || seen.has(norm)) continue;
-		seen.add(norm);
-		out.push(norm);
-	}
-	return out;
-}
-
-function computeDiff(
-	previous: Map<string, { url: AutomergeUrl; bytes: Uint8Array }>,
-	current: Map<string, Uint8Array>,
-): Diff {
-	const added: string[] = [];
-	const modified: string[] = [];
-	const deleted: string[] = [];
-	for (const [p, bytes] of current) {
-		const prev = previous.get(p);
-		if (!prev) added.push(p);
-		else if (!byteEq(prev.bytes, bytes)) modified.push(p);
-	}
-	for (const p of previous.keys()) {
-		if (!current.has(p)) deleted.push(p);
-	}
-	added.sort();
-	modified.sort();
-	deleted.sort();
-	return { added, modified, deleted };
-}
-
-async function pushFiles(
-	repo: Repo,
-	fsFiles: Map<string, Uint8Array>,
-	previous: Map<string, { url: AutomergeUrl; bytes: Uint8Array }> | undefined,
-	isArtifactPath: IsArtifact,
-): Promise<VfsNode> {
-	const root = newDir();
-	let created = 0;
-	let updated = 0;
-	let unchanged = 0;
-	for (const [posixPath, bytes] of fsFiles) {
-		const segments = posixPath.split("/").filter(Boolean);
-		const isArtifact = isArtifactPath(posixPath);
-		const fresh = makeFileEntry(posixPath, bytes, isArtifact);
-		const prev = previous?.get(posixPath);
-
-		let baseUrl: AutomergeUrl;
-		if (prev && byteEq(prev.bytes, bytes)) {
-			// Unchanged path: keep the existing file-doc URL. For artifacts
-			// we'll re-pin from the current heads below.
-			baseUrl = stripHeads(prev.url);
-			unchanged++;
-		} else if (prev) {
-			// Changed path: mutate the existing file doc in place (see
-			// applyFileEntry). This keeps the file URL stable across edits and
-			// avoids the propagation race where a brand-new file doc URL is
-			// referenced by the folder before its bytes have reached the server.
-			const refreshUrl = stripHeads(prev.url);
-			const handle = await repo.find<UnixFileEntry>(refreshUrl);
-			applyFileEntry(handle, fresh);
-			baseUrl = refreshUrl;
-			updated++;
-			dlog("pushFiles updated %s url=%s artifact=%s bytes=%d", posixPath, baseUrl, isArtifact, bytes.length);
-		} else {
-			// New path: create a fresh file doc.
-			const handle = repo.create<UnixFileEntry>(fresh);
-			baseUrl = handle.url;
-			created++;
-			dlog("pushFiles created %s url=%s artifact=%s bytes=%d", posixPath, baseUrl, isArtifact, bytes.length);
-		}
-
-		const finalUrl = isArtifact
-			? pinUrl(await repo.find<UnixFileEntry>(baseUrl))
-			: baseUrl;
-		setFileAt(root, segments, finalUrl);
-	}
-	dlog("pushFiles done: %d created, %d updated, %d unchanged", created, updated, unchanged);
-	return root;
-}
-
-/**
- * Re-pin every artifact leaf in the folder doc to its file doc's current
- * heads. Bare (non-artifact) URLs are left as-is since they already track
- * current heads implicitly. Returns true if any leaf URL was rewritten.
- */
-async function refreshFolderPins(
-	repo: Repo,
-	folderHandle: DocHandle<unknown>,
+// Re-pin artifact leaves to their docs' current (post-merge) heads. Returns the docs that moved.
+// Encode the saved files again so artifacts pin to the heads sync brought in;
+// returns the docs that changed.
+async function refreshPins(
+	docs: Docs,
+	rootUrl: AutomergeUrl,
 	shape: Shape,
-	isArtifactPath: IsArtifact,
-): Promise<boolean> {
-	const tree = await shape.decode({ repo, root: folderHandle });
-	const refreshed = newDir();
-	let changed = false;
-	for (const [posixPath, currentUrl] of flattenLeaves(tree)) {
-		const segments = posixPath.split("/").filter(Boolean);
-		let finalUrl: AutomergeUrl = currentUrl;
-		if (isArtifactPath(posixPath)) {
-			const handle = await repo.find<UnixFileEntry>(stripHeads(currentUrl));
-			const repinned = pinUrl(handle);
-			if (repinned !== currentUrl) {
-				finalUrl = repinned;
-				changed = true;
-			}
-		}
-		setFileAt(refreshed, segments, finalUrl);
-	}
-	if (changed) {
-		dlog("refreshFolderPins: re-pinned artifacts to current heads");
-		await shape.encode({
-			repo,
-			tree: refreshed,
-			previousRoot: folderHandle,
-			isArtifactDir: isArtifactPath,
-		});
-	}
-	return changed;
+	isArtifact: IsArtifact,
+): Promise<AutomergeUrl[]> {
+	const headsOf = async () =>
+		new Map(await Promise.all(docs.urls().map(async (u) => [u, (await docs.heads(u)).join()] as const)));
+	const files = bytesOf(await shape.decode({ docs, root: rootUrl }));
+	const before = await headsOf();
+	await shape.encode({ docs, files, previousRoot: rootUrl, isArtifact });
+	const after = await headsOf();
+	return [...after].filter(([u, h]) => before.get(u) !== h).map(([u]) => u);
 }
 
-async function readFileBytes(
-	repo: Repo,
-	tree: VfsNode,
-): Promise<Map<string, { url: AutomergeUrl; bytes: Uint8Array }>> {
-	const out = new Map<string, { url: AutomergeUrl; bytes: Uint8Array }>();
-	for (const [posixPath, fileUrl] of flattenLeaves(tree)) {
-		const handle = await repo.find<UnixFileEntry>(fileUrl);
-		out.set(posixPath, {
-			url: fileUrl,
-			bytes: contentToBytes(handle.doc().content),
-		});
-	}
-	return out;
+const readSaved = (docs: Docs, shape: Shape, root: AutomergeUrl): Promise<Files> => shape.decode({ docs, root });
+
+const bytesOf = (files: Files) => new Map([...files].map(([p, { bytes }]) => [p, bytes]));
+
+// Write the working tree's files into a root (a new one without `previousRoot`),
+// leaving the root alone when nothing changed.
+async function writeFiles(
+	docs: Docs,
+	shape: Shape,
+	fsFiles: FileTree,
+	saved: Files | undefined,
+	isArtifact: IsArtifact,
+	{ previousRoot, title, moved }: { previousRoot?: AutomergeUrl; title?: string; moved?: Map<string, string> },
+): Promise<AutomergeUrl> {
+	if (previousRoot && saved && changes(saved, fsFiles).length === 0) return previousRoot;
+	return shape.encode({ docs, files: fsFiles, previousRoot, title, isArtifact, moved });
 }
 
-async function materializeTree(
-	repo: Repo,
-	root: string,
-	tree: VfsNode,
-	// Paths left exactly as they are on disk: neither written nor deleted.
-	keep: ReadonlySet<string> = new Set(),
-): Promise<LastSync> {
-	const leaves = flattenLeaves(tree);
-	const record: LastSync = new Map();
-
-	// Fetch all leaves concurrently: a single Subduction connection
-	// multiplexes concurrent `repo.find`s, so per-doc sync round-trips overlap
-	// instead of serializing (benched vs serial and vs the old worker pool in
-	// ADR-031/032). The transport's own receive-credit windowing is the
-	// backpressure; no artificial cap here.
-	const desired = new Map<string, Uint8Array>();
-	await Promise.all(
-		[...leaves].map(async ([posixPath, fileUrl]) => {
-			const handle = await repo.find<UnixFileEntry>(fileUrl);
-			// Content and heads read together, so the record names exactly
-			// the version written to disk.
-			desired.set(posixPath, contentToBytes(handle.doc().content));
-			record.set(posixPath, { url: stripHeads(fileUrl), heads: handle.heads() });
-		}),
-	);
-	dlog("materialize desired: %d files", desired.size);
-	// Invariant: every leaf was fetched. The loop below DELETES anything on
-	// disk that isn't in `desired`, so a silent fetch shortfall must be a loud
-	// error here rather than a tree wipe.
-	if (desired.size !== leaves.size) {
-		throw new Error(
-			`materialize fetched ${desired.size} of ${leaves.size} documents; refusing to reconcile a partial tree`,
-		);
-	}
-
-	const ig = await loadIgnore(root);
-	const present = await walkDir(root, ig);
-
-	let written = 0;
-	let removed = 0;
-	for (const [posixPath, bytes] of desired) {
-		if (keep.has(posixPath)) continue;
-		if (byteEq(present.get(posixPath), bytes)) continue;
-		await writeFileAtomic(path.join(root, fromPosix(posixPath)), bytes);
-		written++;
+// Make the working tree hold exactly `files`, each labelled with its doc's url.
+// Paths in `keep` are left exactly as they are on disk: neither written nor deleted.
+async function materialize(root: string, files: Files, keep: ReadonlySet<string> = new Set()): Promise<void> {
+	const present = await walk(root);
+	for (const [posixPath, { bytes }] of files) {
+		if (keep.has(posixPath) || byteEq(present.get(posixPath), bytes)) continue;
+		await writeFileMkdir(path.join(root, fromPosix(posixPath)), bytes);
 	}
 	for (const posixPath of present.keys()) {
-		if (desired.has(posixPath) || keep.has(posixPath)) continue;
-		try {
-			await fs.unlink(path.join(root, fromPosix(posixPath)));
-			removed++;
-		} catch {
-			// already gone
-		}
+		if (files.has(posixPath) || keep.has(posixPath)) continue;
+		await fs.rm(path.join(root, fromPosix(posixPath)), { force: true });
 		await pruneEmptyDirs(root, path.dirname(fromPosix(posixPath)));
 	}
-	dlog("materialize done: %d written, %d removed", written, removed);
-	for (const p of keep) record.delete(p);
-	return record;
+	await writeUrlAttrs(root, [...files].filter(([p]) => !keep.has(p)));
 }
 
 const fromPosix = (p: string) => p.split("/").join(path.sep);
 
 async function pruneEmptyDirs(root: string, relDir: string): Promise<void> {
-	let dir = relDir;
-	while (dir && dir !== "." && dir !== path.sep) {
+	for (let dir = relDir; dir && dir !== "." && dir !== path.sep; dir = path.dirname(dir)) {
 		const full = path.join(root, dir);
-		try {
-			const entries = await fs.readdir(full);
-			if (entries.length > 0) return;
-			await fs.rmdir(full);
-		} catch {
-			return;
-		}
-		dir = path.dirname(dir);
+		const entries = await fs.readdir(full).catch(() => null);
+		if (!entries || entries.length > 0) return;
+		await fs.rmdir(full);
 	}
 }
 
-function sameTree(a: VfsNode, b: VfsNode): boolean {
-	const av = flattenLeaves(a);
-	const bv = flattenLeaves(b);
-	if (av.size !== bv.size) return false;
-	for (const [k, v] of av) {
-		if (bv.get(k) !== v) return false;
-	}
-	return true;
-}
 
-export type { Shape, UnixFileEntry, VfsNode, PushworkConfig };
+export const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+
+export { listShapes, removeShape };
