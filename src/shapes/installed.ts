@@ -26,7 +26,7 @@ export async function installShape(name: string, code: string): Promise<string> 
 		await loadCustomShape(tmp);
 	} catch (e) {
 		await fs.rm(tmp, { force: true });
-		throw new Error(`not a shape: ${e instanceof Error ? e.message : e}`);
+		throw new Error(`not a shape: ${e instanceof Error ? e.message : e}`, { cause: e });
 	}
 	const dest = installedShapePath(name);
 	await fs.rename(tmp, dest);

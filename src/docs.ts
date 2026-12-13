@@ -375,7 +375,7 @@ export class Docs {
 	private syncDoc(id: DocumentId): Promise<Result> {
 		return this.limit(async () => {
 			const sid = toSedimentreeId(id);
-			let result: Result = { ok: false, received: false };
+			const result: Result = { ok: false, received: false };
 			for (let round = 0; round < SYNC_ROUNDS; round++) {
 				// what was on disk before the round, so a save during it isn't counted as sent
 				const before = await this.onDisk(sid);

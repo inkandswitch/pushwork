@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import * as clack from "@clack/prompts";
+import { stripVTControlCharacters as strip } from "util";
 
 /**
  * Terminal output controller (singleton). One object owns the output
@@ -309,8 +310,6 @@ export class Output {
 	}
 }
 
-const ANSI = /\u001b\[[0-9;]*m/g;
-const strip = (s: string): string => s.replace(ANSI, "");
 
 const fmtMs = (ms: number): string =>
 	ms < 1000
