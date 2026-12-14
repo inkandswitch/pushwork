@@ -1,3 +1,4 @@
+import * as http from "http";
 import * as net from "net";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
@@ -8,6 +9,7 @@ import {
 	type Policy,
 	type Transport,
 } from "@automerge/automerge-subduction";
+import { inMemoryHive, type Hive } from "../src/keyhive";
 
 function transport(ws: WebSocket, stalled: () => boolean): Transport {
 	const queue: Uint8Array[] = [];
@@ -41,13 +43,30 @@ function transport(ws: WebSocket, stalled: () => boolean): Transport {
 }
 
 // A Subduction sync server on an ephemeral port, backed by memory. After stall() it
-// keeps its connections open but never answers.
-export async function startServer(policy?: Policy): Promise<{ url: string; stall(): void; close(): Promise<void> }> {
+// keeps its connections open but never answers. With `keyhive`, it runs a keyhive of its
+// own (the relay members grant to) and serves its card at /keyhive/contact-card, as real
+// subduction servers do.
+export async function startServer(
+	policy?: Policy,
+	{ keyhive = false }: { keyhive?: boolean } = {},
+): Promise<{ url: string; node: Subduction; hive?: Hive; stall(): void; close(): Promise<void> }> {
 	setSubductionLogLevel("error");
-	const node = new Subduction({ signer: createMemorySigner(), storage: createMemoryStorage(), policy });
-	const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-	await new Promise(resolve => wss.once("listening", resolve));
-	const { port } = wss.address() as { port: number };
+	const seed = crypto.getRandomValues(new Uint8Array(32));
+	const hive = keyhive ? await inMemoryHive(seed) : undefined;
+	const node = new Subduction({ signer: createMemorySigner(seed), storage: createMemoryStorage(), policy, keyhive: hive?.access });
+	const server = http.createServer((req, res) => {
+		if (!hive || req.url !== "/keyhive/contact-card") {
+			res.writeHead(404).end();
+			return;
+		}
+		hive
+			.run(async () => (await hive.keyhive.contactCard()).toBytes())
+			.then(card => res.writeHead(200, { "content-type": "application/octet-stream" }).end(Buffer.from(card)))
+			.catch(() => res.writeHead(500).end());
+	});
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+	const wss = new WebSocketServer({ server });
+	const { port } = server.address() as net.AddressInfo;
 	// The service name must equal the client's URL.host or the handshake fails.
 	const host = `127.0.0.1:${port}`;
 	let stalled = false;
@@ -57,12 +76,15 @@ export async function startServer(policy?: Policy): Promise<{ url: string; stall
 	});
 	return {
 		url: `ws://${host}`,
+		node,
+		hive,
 		stall: () => {
 			stalled = true;
 		},
 		async close() {
 			for (const ws of wss.clients) ws.terminate();
 			await new Promise(resolve => wss.close(resolve));
+			await new Promise(resolve => server.close(resolve));
 			await node.close();
 			node.free();
 		},
