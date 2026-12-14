@@ -1,51 +1,70 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { createMemoryStorage } from "@automerge/automerge-subduction";
+import { ATTRIBUTES_FILE, readAttributes } from "./attributes.js";
 import {
 	CONFIG_VERSION,
 	configExists,
+	type PushworkConfig,
 	pushworkDir,
 	readConfig,
 	readOldConfig,
 	storageDir,
 	writeConfig,
-	type PushworkConfig,
 } from "./config.js";
 import { Docs, type SyncReport } from "./docs.js";
+import { byteEq, type FileTree, walkDir, writeFileAtomic, writeFileMkdir } from "./fs-tree.js";
 import { loadIgnore } from "./ignore.js";
-import { ATTRIBUTES_FILE, readAttributes } from "./attributes.js";
-import { byteEq, walkDir, writeFileAtomic, writeFileMkdir, type FileTree } from "./fs-tree.js";
 import { loadSeed, signerFrom } from "./key.js";
+import { fetchServerCard, type Hive, openHive, receiveServerCard } from "./keyhive.js";
 import { log } from "./log.js";
 import { decide, hasConflictMarkers } from "./merge.js";
-import { FsStorage } from "./storage.js";
-import { readUrlAttr, writeUrlAttrs } from "./xattr.js";
-import { encodeHeads, isValidAutomergeUrl, stripHeads, type AutomergeUrl } from "./url.js";
+import {
+	type AccessLevel,
+	canRead,
+	canWrite,
+	codec,
+	createGroup,
+	docId,
+	groupOf,
+	newIdIn,
+} from "./protected.js";
+import { loadCustomShape } from "./shapes/custom.js";
+import {
+	applyFileEntry,
+	type File,
+	installShape,
+	isInArtifactDir,
+	listShapes,
+	makeFileEntry,
+	normalizeArtifactDir,
+	patchworkFolderShape,
+	readFileEntry,
+	removeShape,
+	resolveShape,
+	type Shape,
+	type UnixFileEntry,
+	vfsShape,
+} from "./shapes/index.js";
 import {
 	appendSnarf,
 	decodeBytes,
 	encodeBytes,
 	listSnarfs,
-	takeSnarf,
 	type Snarf,
+	takeSnarf,
 } from "./snarf.js";
+import { FsStorage } from "./storage.js";
 import {
-	applyFileEntry,
-	installShape,
-	listShapes,
-	removeShape,
-	isInArtifactDir,
-	makeFileEntry,
-	normalizeArtifactDir,
-	patchworkFolderShape,
-	readFileEntry,
-	resolveShape,
-	vfsShape,
-	type File,
-	type Shape,
-	type UnixFileEntry,
-} from "./shapes/index.js";
-import { loadCustomShape } from "./shapes/custom.js";
+	type AutomergeUrl,
+	type DocumentId,
+	encodeHeads,
+	isProtected,
+	isValidAutomergeUrl,
+	parseAutomergeUrl,
+	stripHeads,
+} from "./url.js";
+import { readUrlAttr, writeUrlAttrs } from "./xattr.js";
 
 const dlog = log("pushwork");
 
@@ -84,6 +103,10 @@ export type InitOpts = {
 	artifactDirectories?: readonly string[];
 	online?: boolean; // default: true
 	syncServer?: string;
+	/** Protect the repo with keyhive; the sync server gets `serverAccess` (default relay) on its group. */
+	keyhive?: {
+		serverAccess?: AccessLevel;
+	};
 };
 
 export type CloneOpts = {
@@ -116,24 +139,101 @@ export type Change = {
 	after?: Uint8Array;
 };
 
-async function openDocs(root: string, server?: string): Promise<Docs> {
-	return Docs.open({
-		storage: await FsStorage.open(storageDir(root)),
-		signer: signerFrom(await loadSeed()),
-		server,
-	});
+// A keyhive repo's docs are encrypted with this machine's hive, and new ones are made in
+// the repo's group (unknown to a machine that can read the repo but not add to it).
+type Protection = { hive: Hive; group?: string };
+
+async function openDocs(root: string, server?: string, prot?: Protection): Promise<Docs> {
+	try {
+		return await Docs.open({
+			storage: await FsStorage.open(storageDir(root)),
+			signer: signerFrom(await loadSeed()),
+			server,
+			...(prot && {
+				keyhive: prot.hive.access,
+				codec: codec(prot.hive),
+				newId: prot.group ? newIdIn(prot.hive, prot.group) : noGroup,
+				onClose: () => prot.hive.close(),
+			}),
+		});
+	} catch (e) {
+		await prot?.hive.close();
+		throw e;
+	}
 }
 
-async function openRepo(cwd: string, { online = false } = {}) {
+/** This machine's hive. */
+async function openMachineHive(opts: { reader?: boolean } = {}): Promise<Hive> {
+	return openHive(await loadSeed(), opts);
+}
+
+const noGroup = async (): Promise<never> => {
+	throw new Error("this machine's keyhive doesn't know this repo's group, so it can't add files to it");
+};
+
+/**
+ * This machine's hive, set up for a new keyhive repo: the repo's group, with the sync
+ * server (its card fetched now) given `serverAccess` so it can store and forward.
+ */
+async function protectNewRepo(server: string | undefined, opts: NonNullable<InitOpts["keyhive"]>): Promise<Protection> {
+	if (!server) throw new Error("--keyhive needs the sync server, which is given access to the repo's group; drop --offline");
+	const hive = await openMachineHive();
+	try {
+		const relay = await receiveServerCard(hive, await fetchServerCard(server));
+		const group = await createGroup(hive, relay, opts.serverAccess);
+		return { hive, group };
+	} catch (e) {
+		await hive.close();
+		throw e;
+	}
+}
+
+// A reader (status, diff, cut, …) changes no docs, so it leaves the keyhive archive alone.
+async function openRepo(cwd: string, { online = false, reader = false } = {}) {
 	const root = path.resolve(cwd);
 	const config = await readConfig(root);
-	const docs = await openDocs(root, online ? (config.syncServer ?? DEFAULT_SERVER) : undefined);
-	return { root, config, docs };
+	const server = online ? (config.syncServer ?? DEFAULT_SERVER) : undefined;
+	const rootId = parseAutomergeUrl(config.rootUrl).documentId;
+	if (!isProtected(rootId)) return { root, config, docs: await openDocs(root, server) };
+	const hive = await openMachineHive({ reader });
+	const group = await groupOf(hive, rootId).catch(async e => {
+		await hive.close();
+		throw e;
+	});
+	const docs = await openDocs(root, server, { hive, group });
+	// opening online synced keyhive, so a revocation has reached this hive by now
+	if (docs.online && !(await canRead(hive, rootId))) {
+		await docs.close();
+		throw new Error("you no longer have access to this keyhive repo; the files here are left as they were");
+	}
+	return { root, config, docs, hive, group };
 }
+
+// A server can rebuild what it sends a peer in the background after taking something in
+// from it (such as a key holder's delegation), so a clone that can't read yet syncs keyhive
+// again a few times before taking no for an answer.
+async function canReadSoon(docs: Docs, hive: Hive, id: DocumentId): Promise<boolean> {
+	for (const wait of [0, 500, 1500, 3000]) {
+		if (wait) {
+			await new Promise(resolve => setTimeout(resolve, wait));
+			await docs.syncKeyhive();
+		}
+		if (await canRead(hive, id)) return true;
+	}
+	return false;
+}
+
+// In a keyhive repo only those with edit access, who know its group, write.
+async function writable(repo: { config: PushworkConfig; hive?: Hive; group?: string }): Promise<boolean> {
+	if (!repo.hive) return true;
+	return repo.group !== undefined && (await canWrite(repo.hive, parseAutomergeUrl(repo.config.rootUrl).documentId));
+}
+
+const READ_ONLY = "read-only repo: you can read it but not edit it";
 
 // The tree as last saved, with every file's bytes. Offline; the caller calls close.
 async function loadSavedTree(cwd: string) {
-	const { root, config, docs } = await openRepo(cwd);
+	const { root, config, docs } = await openRepo(cwd, { reader: true });
 	const close = () => docs.close();
 	try {
 		const shape = await resolveShape(config.shape);
@@ -194,7 +294,8 @@ export async function init(
 		? (p) => attrs.isArtifact(p)
 		: (p) => isInArtifactDir(p, artifactDirs);
 
-	const docs = await openDocs(root, online ? (opts.syncServer ?? DEFAULT_SERVER) : undefined);
+	const server = online ? (opts.syncServer ?? DEFAULT_SERVER) : undefined;
+	const docs = await openDocs(root, server, opts.keyhive && (await protectNewRepo(server, opts.keyhive)));
 	try {
 		const shape = await resolveShape(opts.shape);
 		report("Reading working tree");
@@ -246,13 +347,34 @@ async function attach(opts: CloneOpts, mode: Attach, report: Reporter): Promise<
 			);
 		}
 	}
+	const fresh = await fs.stat(pushworkDir(root)).then(() => false, () => true);
 	await fs.mkdir(pushworkDir(root), { recursive: true });
+	try {
+		return await attachRepo(opts, url, root, mode, report);
+	} catch (e) {
+		// don't leave a half-made .pushwork behind
+		if (fresh) await fs.rm(pushworkDir(root), { recursive: true, force: true });
+		throw e;
+	}
+}
 
+async function attachRepo(opts: CloneOpts, url: AutomergeUrl, root: string, mode: Attach, report: Reporter): Promise<RepoSummary> {
 	const server = opts.syncServer ?? DEFAULT_SERVER;
-	const docs = await openDocs(root, server);
+	const rootId = parseAutomergeUrl(url).documentId;
+	const hive = isProtected(rootId) ? await openMachineHive() : undefined;
+	const docs = await openDocs(root, server, hive && { hive });
 	try {
 		if (!docs.online) {
 			throw new Error(`could not connect to ${server}: ${docs.report().error}`);
+		}
+		// opening synced keyhive, so this hive knows what the server let it see
+		if (hive && !(await canReadSoon(docs, hive, rootId))) {
+			const known = await hive.run(() => hive.keyhive.hasDocument(docId(rootId)));
+			throw new Error(
+				known
+					? `${url} is a keyhive repo you can't read: you have relay access at most, so its contents can't be decrypted here`
+					: `${url} is a keyhive repo you don't have access to (or it doesn't exist)`,
+			);
 		}
 		report("Fetching repository");
 		const { shape, shapeName } = await resolveCloneShape(docs, url, root, opts);
@@ -430,6 +552,9 @@ export async function url(cwd: string): Promise<AutomergeUrl> {
 // that changed underneath it would look like a local edit to its next sync and be undone.
 async function openDetached(root: string, url: AutomergeUrl, server?: string): Promise<Docs> {
 	dlog("detached %s", url);
+	if (isProtected(parseAutomergeUrl(url).documentId)) {
+		throw new Error("a single keyhive doc can't be fetched on its own; clone its repo");
+	}
 	const config = (await configExists(root)) ? await readConfig(root) : undefined;
 	return Docs.open({
 		storage: createMemoryStorage(),
@@ -501,8 +626,10 @@ export async function sync(
 	warn: Warn = noWarn,
 ): Promise<SyncResult> {
 	if (!opts.nuclear) return syncWorkdir(cwd, report, warn);
-	const { root, config, docs } = await openRepo(cwd, { online: true });
+	const repo = await openRepo(cwd, { online: true });
+	const { root, config, docs } = repo;
 	try {
+		if (!(await writable(repo))) throw new Error(READ_ONLY);
 		report("Recreating documents");
 		await nuclearize(docs, root, config, warn);
 		if (docs.online) report("Publishing to sync server");
@@ -520,8 +647,10 @@ export async function sync(
  * Anyone holding an old file URL keeps it; this repo stops referencing it.
  */
 export async function nuclearizeRepo(cwd: string, warn: Warn = noWarn): Promise<void> {
-	const { root, config, docs } = await openRepo(cwd);
+	const repo = await openRepo(cwd);
+	const { root, config, docs } = repo;
 	try {
+		if (!(await writable(repo))) throw new Error(READ_ONLY);
 		await nuclearize(docs, root, config, warn);
 	} finally {
 		await docs.close();
@@ -554,9 +683,11 @@ export async function save(
 	report: Reporter = noReport,
 	warn: Warn = noWarn,
 ): Promise<void> {
-	const { root, config, docs } = await openRepo(cwd);
+	const repo = await openRepo(cwd);
+	const { root, config, docs } = repo;
 	dlog("save root=%s", root);
 	try {
+		if (!(await writable(repo))) throw new Error(READ_ONLY);
 		const isArtifact = await resolveIsArtifact(root, config.artifactDirectories, warn);
 		const shape = await resolveShape(config.shape);
 		const saved = await readSaved(docs, shape, config.rootUrl);
@@ -589,7 +720,8 @@ export async function save(
  * A file holding pushwork's conflict markers is not synced until they're gone.
  */
 async function syncWorkdir(cwd: string, report: Reporter, warn: Warn): Promise<SyncResult> {
-	const { root, config, docs } = await openRepo(cwd, { online: true });
+	const repo = await openRepo(cwd, { online: true });
+	const { root, config, docs } = repo;
 	dlog("sync root=%s online=%s", root, docs.online);
 	try {
 		const isArtifact = await resolveIsArtifact(root, config.artifactDirectories, warn);
@@ -618,6 +750,8 @@ async function syncWorkdir(cwd: string, report: Reporter, warn: Warn): Promise<S
 		}
 		for (const p of base.keys()) if (!fsFiles.has(p)) touched.add(p);
 		dlog("sync: %d paths changed locally, %d held", touched.size, held.size);
+		// without edit access, sync only pulls, and only into a clean tree
+		if (touched.size > 0 && !(await writable(repo))) throw new Error(`${READ_ONLY}; \`pushwork cut\` your changes first`);
 
 		// Every decision is made against the server's copy, so it must be
 		// confirmed pulled: the folder docs first, then each changed file. A
@@ -715,7 +849,8 @@ async function syncWorkdir(cwd: string, report: Reporter, warn: Warn): Promise<S
 		if (docs.online) {
 			report("Syncing with server");
 			await docs.sync();
-			if ([...fsFiles.keys()].some(isArtifact)) {
+			// re-pinning changes the folder docs, which a reader can't write
+			if ([...fsFiles.keys()].some(isArtifact) && (await writable(repo))) {
 				const repinned = await refreshPins(docs, rootUrl, shape, isArtifact);
 				if (repinned.length) await docs.sync(repinned);
 			}

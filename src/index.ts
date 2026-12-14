@@ -1,21 +1,21 @@
 export {
-	init,
 	clone,
-	track,
-	merge,
-	migrate,
-	shapeInstall,
-	sync,
-	save,
-	status,
+	cutWorkdir,
+	DEFAULT_SERVER,
 	diff,
 	heads,
-	url,
-	cutWorkdir,
-	pasteSnarf,
-	showSnarfs,
+	init,
+	merge,
+	migrate,
 	nuclearizeRepo,
-	DEFAULT_SERVER,
+	pasteSnarf,
+	save,
+	shapeInstall,
+	showSnarfs,
+	status,
+	sync,
+	track,
+	url,
 } from "./pushwork.js";
 export type {
 	Change,
@@ -27,6 +27,7 @@ export type {
 	SyncSummary,
 	Warn,
 } from "./pushwork.js";
+export { ACCESS_LEVELS, type AccessLevel } from "./protected.js";
 export type { Docs, SyncReport } from "./docs.js";
 export {
 	isValidAutomergeUrl,
@@ -35,18 +36,18 @@ export {
 	stripHeads,
 } from "./url.js";
 export type { AutomergeUrl, DocumentId } from "./url.js";
-export { Attributes, readAttributes, ATTRIBUTES_FILE } from "./attributes.js";
+export { Attributes, ATTRIBUTES_FILE, readAttributes } from "./attributes.js";
 export type { Snarf, SnarfEntry } from "./snarf.js";
 export type { PushworkConfig } from "./config.js";
 export { CONFIG_VERSION } from "./config.js";
-export type { File, Shape, VfsNode, UnixFileEntry } from "./shapes/index.js";
+export type { File, Shape, UnixFileEntry, VfsNode } from "./shapes/index.js";
 export {
-	vfsShape,
-	patchworkFolderShape,
 	isInArtifactDir,
-	normalizeArtifactDir,
-	readFileDocs,
-	writeFileDocs,
 	listShapes,
+	normalizeArtifactDir,
+	patchworkFolderShape,
+	readFileDocs,
 	removeShape,
+	vfsShape,
+	writeFileDocs,
 } from "./shapes/index.js";

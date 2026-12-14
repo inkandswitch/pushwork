@@ -1,35 +1,36 @@
 #!/usr/bin/env node
 import "./log.js"; // sets up DEBUG=true → DEBUG=* before anything else
-import { Command } from "@commander-js/extra-typings";
 import * as path from "path";
+import { Command } from "@commander-js/extra-typings";
+import type { SyncReport } from "./docs.js";
+import { log } from "./log.js";
+import { out } from "./output.js";
+import { ACCESS_LEVELS, isAccessLevel } from "./protected.js";
 import {
 	clone,
-	merge,
-	shapeInstall,
-	listShapes,
-	removeShape,
-	migrate,
-	track,
 	cutWorkdir,
 	diff,
 	heads,
 	init,
+	listShapes,
+	merge,
+	migrate,
 	pasteSnarf,
 	plural,
+	removeShape,
+	type RepoSummary,
 	save,
+	shapeInstall,
 	showSnarfs,
 	status,
 	sync,
+	type SyncSummary,
+	track,
 	url,
 	yeet,
 	yoink,
-	type RepoSummary,
-	type SyncSummary,
 } from "./pushwork.js";
-import type { SyncReport } from "./docs.js";
 import type { AutomergeUrl } from "./url.js";
-import { log } from "./log.js";
-import { out } from "./output.js";
 import { formatVersions } from "./version.js";
 
 const dlog = log("cli");
@@ -148,8 +149,17 @@ program
 		collect,
 		undefined as string[] | undefined,
 	)
+	.option("--keyhive", "Protect the repo with keyhive: only you can read it, unless you give others access")
+	.option(
+		"--server-access <level>",
+		"With --keyhive: what the sync server may do, relay (store and forward, not read), read, edit or admin",
+		"relay",
+	)
 	.action(async (dir, opts) => {
 		dlog("init dir=%s opts=%o", dir, opts);
+		if (!isAccessLevel(opts.serverAccess)) {
+			throw new Error(`--server-access must be one of ${ACCESS_LEVELS.join(", ")}`);
+		}
 		const root = path.resolve(dir);
 		out.intro("pushwork init");
 		out.task(opts.offline ? "Initializing" : "Connecting to sync server");
@@ -160,6 +170,7 @@ program
 				artifactDirectories: opts.artifactDir,
 				online: !opts.offline,
 				syncServer: opts.syncServer,
+				...(opts.keyhive && { keyhive: { serverAccess: opts.serverAccess } }),
 			},
 			report,
 			warn,
