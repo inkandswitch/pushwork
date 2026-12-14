@@ -37,6 +37,8 @@ export type Hive = {
 	id: Uint8Array;
 	/** For Subduction's `keyhive` option. */
 	access: KeyhiveAccess;
+	/** The Anyone groups of the published keys imported, whose ops go to every peer (see `access`). */
+	apps: Identifier[];
 	/** Write the archive back (unless opened as a reader) and release the lock. */
 	close(): Promise<void>;
 };
@@ -61,11 +63,13 @@ export async function openHive(seed: Uint8Array, { reader = false, file = archiv
 		const run = serial();
 		const header = (await keyhive.toArchive()).toBytes().slice(0, ARCHIVE_HEADER);
 		let closed = false;
+		const apps: Identifier[] = [];
 		return {
 			keyhive,
 			run,
 			id: keyhive.id.toBytes(),
-			access: access(keyhive, run, header),
+			access: access(keyhive, run, header, apps),
+			apps,
 			async close() {
 				if (closed) return;
 				closed = true;
@@ -90,7 +94,8 @@ export async function inMemoryHive(seed: Uint8Array = crypto.getRandomValues(new
 	const keyhive = await Keyhive.init(Signer.memorySignerFromBytes(seed), CiphertextStore.newInMemory(), () => {});
 	const run = serial();
 	const header = (await keyhive.toArchive()).toBytes().slice(0, ARCHIVE_HEADER);
-	return { keyhive, run, id: keyhive.id.toBytes(), access: access(keyhive, run, header), close: async () => {} };
+	const apps: Identifier[] = [];
+	return { keyhive, run, id: keyhive.id.toBytes(), access: access(keyhive, run, header, apps), apps, close: async () => {} };
 }
 
 // An archive starts with a 4-byte magic and a format byte (subduction_keyhive's native
@@ -100,8 +105,12 @@ const ARCHIVE_HEADER = 5;
 /**
  * The hive as Subduction's keyhive protocol uses it: everything is bytes, and every call
  * goes through `run`.
+ *
+ * A peer is sent the events keyhive picks for it, and the ops of every app's Anyone this hive
+ * holds a key for. A server learns of a holder's import only that way: before it has the
+ * repo, the holder doesn't know the server is in Anyone. Those ops are public, as the key is.
  */
-function access(keyhive: Keyhive, run: Serial, header: Uint8Array): KeyhiveAccess {
+function access(keyhive: Keyhive, run: Serial, header: Uint8Array, apps: Identifier[]): KeyhiveAccess {
 	const principal = (id: Uint8Array) => keyhive.getPrincipal(new Identifier(id));
 	return {
 		id: () => keyhive.id.toBytes(),
@@ -110,7 +119,14 @@ function access(keyhive: Keyhive, run: Serial, header: Uint8Array): KeyhiveAcces
 		pendingEventHashes: () => run(async () => [...(await keyhive.pendingEventHashes())] as Uint8Array[]),
 		isKnownAgent: id => run(() => keyhive.hasAgent(new Identifier(id))),
 		// called for both sides of a pair on every sync request: answer from keyhive's cache
-		eventsForAgent: id => run(async () => keyhive.cachedEventsForAgent(await principal(id))),
+		eventsForAgent: id =>
+			run(async () => {
+				const events = await keyhive.cachedEventsForAgent(await principal(id));
+				for (const app of apps) {
+					for (const [k, v] of await keyhive.cachedEventsForAgent(await keyhive.getPrincipal(app))) events.set(k, v);
+				}
+				return events;
+			}),
 		signBytes: payload => run(async () => (await keyhive.trySign(payload)).toBytes()),
 		ingestEvents: events => run(async () => (await keyhive.ingestEventsBytes(events)) as Uint8Array[]),
 		receiveContactCard: card =>

@@ -20,13 +20,15 @@ describe("keyhive repos", () => {
 	let work: string;
 	let alice: NodeJS.ProcessEnv;
 	let bob: NodeJS.ProcessEnv;
+	let carol: NodeJS.ProcessEnv;
 	let laptop: NodeJS.ProcessEnv;
 
 	beforeEach(async () => {
 		work = tmp.dirSync({ unsafeCleanup: true }).name;
-		for (const who of ["alice", "bob", "laptop"]) await fs.mkdir(path.join(work, who, "home"), { recursive: true });
+		for (const who of ["alice", "bob", "carol", "laptop"]) await fs.mkdir(path.join(work, who, "home"), { recursive: true });
 		alice = homeEnv(path.join(work, "alice", "home"));
 		bob = homeEnv(path.join(work, "bob", "home"));
+		carol = homeEnv(path.join(work, "carol", "home"));
 		laptop = homeEnv(path.join(work, "laptop", "home"));
 	});
 
@@ -209,6 +211,95 @@ describe("keyhive repos", () => {
 		const copy = path.join(work, "bob", "repo");
 		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
 		expect(await readText(path.join(copy, "notes.md"))).toBe("from the laptop");
+	});
+
+	// Carol publishes an app's key; Alice and Bob each add it
+	async function testApp({ edit = false } = {}) {
+		const made = await pushwork(
+			["--porcelain", "keyhive", "apps", "create", "testapp", "--sync-server", server.url, ...(edit ? ["--edit"] : [])],
+			work,
+			carol,
+		);
+		const keyDoc = /^ok\tKEY DOC\t(\S+)$/m.exec(made.stdout)?.[1];
+		expect(keyDoc).toMatch(/^automerge:/);
+		for (const env of [alice, bob]) {
+			await pushwork(["keyhive", "apps", "add", "testapp", keyDoc!, "--sync-server", server.url], work, env);
+		}
+		expect((await pushwork(["keyhive", "apps", "ls"], work, bob)).stdout).toMatch(/^testapp\tkey here/m);
+	}
+
+	it("makes a repo public to an app's key holders", async () => {
+		await testApp();
+		const dir = path.join(work, "alice", "public");
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(path.join(dir, "readme.md"), "for anyone with testapp's key");
+		await pushwork(["init", "--keyhive", "--public-access", "read", "--public-app", "testapp", "--sync-server", server.url], dir, alice);
+		expect((await pushwork(["keyhive", "access"], dir, alice)).stdout).toMatch(/^read\tpublic \(testapp\)/m);
+
+		// Bob isn't a member: his key makes him a reader
+		const url = (await pushwork(["url"], dir, alice)).stdout.trim();
+		const copy = path.join(work, "bob", "public");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		expect(await userFiles(copy)).toEqual(await userFiles(dir));
+		await fs.writeFile(path.join(copy, "readme.md"), "bob was here");
+		const refused = await pushworkExit(["sync"], copy, bob);
+		expect(refused.stderr + refused.stdout).toMatch(/read-only repo/);
+	});
+
+	it("makes a repo public to Patchwork's key holders, with the key pushwork ships", async () => {
+		const { dir, url } = await aliceRepo({ "readme.md": "for anyone with patchwork" });
+		await pushwork(["keyhive", "public", "read"], dir, alice);
+		expect((await pushwork(["keyhive", "access"], dir, alice)).stdout).toMatch(/^read\tpublic \(patchwork\)/m);
+		expect((await pushwork(["keyhive", "apps", "ls"], work, bob)).stdout).toMatch(/^patchwork\tkey here\tbuilt in$/m);
+
+		const copy = path.join(work, "bob", "repo");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		expect(await readText(path.join(copy, "readme.md"))).toBe("for anyone with patchwork");
+
+		await pushwork(["keyhive", "public", "none"], dir, alice);
+		expect((await pushwork(["keyhive", "access"], dir, alice)).stdout).not.toMatch(/patchwork/);
+	});
+
+	it("makes an existing repo public, history and all", async () => {
+		await testApp();
+		const { dir, url } = await aliceRepo({ "old.txt": "written before it was public" });
+		await pushwork(["keyhive", "public", "read", "--app", "testapp"], dir, alice);
+		const copy = path.join(work, "bob", "repo");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		expect(await readText(path.join(copy, "old.txt"))).toBe("written before it was public");
+	});
+
+	it("lets an edit key's holders write", async () => {
+		await testApp({ edit: true });
+		const dir = path.join(work, "alice", "public");
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(path.join(dir, "readme.md"), "edit me");
+		await pushwork(["init", "--keyhive", "--public-access", "edit", "--public-app", "testapp", "--sync-server", server.url], dir, alice);
+		expect((await pushwork(["keyhive", "access"], dir, alice)).stdout).toMatch(/^edit\tpublic \(testapp\)/m);
+
+		const url = (await pushwork(["url"], dir, alice)).stdout.trim();
+		const copy = path.join(work, "bob", "public");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		await fs.writeFile(path.join(copy, "readme.md"), "edited by a key holder");
+		await fs.writeFile(path.join(copy, "new.md"), "added by a key holder");
+		await pushwork(["sync"], copy, bob);
+		await pushwork(["sync"], dir, alice);
+		expect(await readText(path.join(dir, "readme.md"))).toBe("edited by a key holder");
+		expect(await readText(path.join(dir, "new.md"))).toBe("added by a key holder");
+	});
+
+	it("gives a read key's holders no more than read, whatever the repo shares", async () => {
+		await testApp();
+		const dir = path.join(work, "alice", "public");
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(path.join(dir, "readme.md"), "read only");
+		await pushwork(["init", "--keyhive", "--public-access", "edit", "--public-app", "testapp", "--sync-server", server.url], dir, alice);
+		const url = (await pushwork(["url"], dir, alice)).stdout.trim();
+		const copy = path.join(work, "bob", "public");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		await fs.writeFile(path.join(copy, "readme.md"), "bob tries");
+		const refused = await pushworkExit(["sync"], copy, bob);
+		expect(refused.stderr + refused.stdout).toMatch(/read-only repo/);
 	});
 
 	it("reads its status offline", async () => {

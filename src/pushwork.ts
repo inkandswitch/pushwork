@@ -1,6 +1,17 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { createMemoryStorage } from "@automerge/automerge-subduction";
+import {
+	addApp,
+	type App,
+	appAnyone,
+	createApp,
+	DEFAULT_PUBLIC_APP,
+	importAppKeys,
+	listApps,
+	removeApp,
+	retiredAnyones,
+} from "./apps.js";
 import { ATTRIBUTES_FILE, readAttributes } from "./attributes.js";
 import {
 	CONFIG_VERSION,
@@ -34,6 +45,7 @@ import {
 	members,
 	newIdIn,
 	parseCard,
+	setAccess,
 	setMember,
 } from "./protected.js";
 import { loadCustomShape } from "./shapes/custom.js";
@@ -114,6 +126,10 @@ export type InitOpts = {
 	/** Protect the repo with keyhive; the sync server gets `serverAccess` (default relay) on its group. */
 	keyhive?: {
 		serverAccess?: AccessLevel;
+		/** Make it public to this app (default Patchwork): readable, or editable, by whoever has the app's key. */
+		publicApp?: string;
+		/** What the app's key holders may do; default read. They get no more than the app's key gives. */
+		publicAccess?: PublicLevel;
 	};
 };
 
@@ -170,9 +186,16 @@ async function openDocs(root: string, server?: string, prot?: Protection): Promi
 	}
 }
 
-/** This machine's hive. */
+/** This machine's hive, with the keys of the apps it knows imported (the archive doesn't keep them). */
 async function openMachineHive(opts: { reader?: boolean } = {}): Promise<Hive> {
-	return openHive(await loadSeed(), opts);
+	const hive = await openHive(await loadSeed(), opts);
+	try {
+		await importAppKeys(hive);
+		return hive;
+	} catch (e) {
+		await hive.close();
+		throw e;
+	}
 }
 
 const noGroup = async (): Promise<never> => {
@@ -185,10 +208,13 @@ const noGroup = async (): Promise<never> => {
  */
 async function protectNewRepo(server: string | undefined, opts: NonNullable<InitOpts["keyhive"]>): Promise<Protection> {
 	if (!server) throw new Error("--keyhive needs the sync server, which is given access to the repo's group; drop --offline");
+	// before the hive's lock is taken: fails fast for an app this machine has no key for
+	const anyone = opts.publicApp ? await appAnyone(opts.publicApp) : undefined;
 	const hive = await openMachineHive();
 	try {
 		const relay = await receiveServerCard(hive, await fetchServerCard(server));
 		const group = await createGroup(hive, relay, opts.serverAccess);
+		if (anyone) await setAccess(hive, group, anyone, opts.publicAccess ?? "read");
 		return { hive, group };
 	} catch (e) {
 		await hive.close();
@@ -1310,6 +1336,8 @@ export async function setContactAccess(cwd: string, name: string, level: AccessL
 
 export type AccessEntry = Member & {
 	name?: string;
+	/** The app whose Anyone this is: the repo is public to that app. */
+	app?: string;
 	you: boolean;
 	server: boolean;
 };
@@ -1322,14 +1350,62 @@ export async function repoAccess(cwd: string): Promise<AccessEntry[]> {
 			.then(card => Buffer.from(card.id.toBytes()).toString("base64"))
 			.catch(() => undefined);
 		const names = new Map((await listContacts()).map(c => [c.id, c.name]));
+		const apps = new Map(
+			(await listApps()).flatMap(a => [
+				...(a.anyone ? [[a.anyone, a.name] as const] : []),
+				...a.retired.map(id => [id, `${a.name}, retired key`] as const),
+			]),
+		);
 		const you = Buffer.from(hive.id).toString("base64");
 		return (await members(hive, group)).map(m => ({
 			...m,
 			name: names.get(m.id),
+			app: apps.get(m.id),
 			you: m.id === you,
 			server: m.id === server,
 		}));
 	} finally {
 		await docs.close();
+	}
+}
+
+// ---- public access: apps' published keys (see apps.ts)
+
+/** What an app's key holders may do in a repo shared with it. They get no more than the key gives. */
+export type PublicLevel = "read" | "edit";
+
+/** What anyone with `app`'s key may do in this keyhive repo; none stops sharing it. */
+export async function setPublicAccess(cwd: string, level: PublicLevel | "none", app = DEFAULT_PUBLIC_APP): Promise<void> {
+	const anyone = await appAnyone(app);
+	const { docs, hive, group } = await openKeyhiveRepo(cwd);
+	try {
+		await setAccess(hive, group, anyone, level);
+		// a rotated app's old keys come off as the repo's public access changes
+		for (const old of retiredAnyones(app)) await setAccess(hive, group, old, "none");
+		// as for a new member: a change under the new keys on every doc opens the history
+		if (level !== "none") for (const id of await groupDocs(hive, group)) await docs.touch(stringifyAutomergeUrl(id));
+		await docs.sync();
+	} finally {
+		await docs.close();
+	}
+}
+
+export const keyhiveApps = (): Promise<App[]> => listApps();
+
+/** Fetch an app's key from its key doc and keep it. */
+export async function addKeyhiveApp(name: string, keyDoc: string, syncServer?: string): Promise<App> {
+	return addApp(name, syncServer ?? DEFAULT_SERVER, await loadSeed(), keyDoc);
+}
+
+export const removeKeyhiveApp = (name: string): Promise<void> => removeApp(name);
+
+/** Make an app owned by this machine's identity, and publish its key (read, or edit) in a new key doc. */
+export async function createKeyhiveApp(name: string, syncServer?: string, opts: { edit?: boolean } = {}): Promise<App> {
+	const seed = await loadSeed();
+	const hive = await openMachineHive();
+	try {
+		return await createApp(name, syncServer ?? DEFAULT_SERVER, hive, seed, opts);
+	} finally {
+		await hive.close();
 	}
 }

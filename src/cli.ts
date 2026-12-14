@@ -2,28 +2,34 @@
 import "./log.js"; // sets up DEBUG=true → DEBUG=* before anything else
 import * as path from "path";
 import { Command } from "@commander-js/extra-typings";
+import { DEFAULT_PUBLIC_APP } from "./apps.js";
 import { addContact, listContacts, removeContact } from "./contacts.js";
 import type { SyncReport } from "./docs.js";
 import { log } from "./log.js";
 import { out } from "./output.js";
 import { ACCESS_LEVELS, isAccessLevel } from "./protected.js";
 import {
+	addKeyhiveApp,
 	clone,
+	createKeyhiveApp,
 	cutWorkdir,
 	diff,
 	heads,
 	init,
+	keyhiveApps,
 	keyhiveInfo,
 	listShapes,
 	merge,
 	migrate,
 	pasteSnarf,
 	plural,
+	removeKeyhiveApp,
 	removeShape,
 	repoAccess,
 	type RepoSummary,
 	save,
 	setContactAccess,
+	setPublicAccess,
 	shapeInstall,
 	showSnarfs,
 	status,
@@ -159,11 +165,18 @@ program
 		"With --keyhive: what the sync server may do, relay (store and forward, not read), read, edit or admin",
 		"relay",
 	)
+	.option("--public-access <level>", "With --keyhive: read or edit, for whoever has an app's key (no more than the key gives)")
+	.option("--public-app <app>", `With --public-access: whose app key (default ${DEFAULT_PUBLIC_APP}); see \`pushwork keyhive apps\``)
 	.action(async (dir, opts) => {
 		dlog("init dir=%s opts=%o", dir, opts);
 		if (!isAccessLevel(opts.serverAccess)) {
 			throw new Error(`--server-access must be one of ${ACCESS_LEVELS.join(", ")}`);
 		}
+		if ((opts.publicAccess || opts.publicApp) && !opts.keyhive) throw new Error("--public-access and --public-app need --keyhive");
+		if (opts.publicAccess !== undefined && opts.publicAccess !== "read" && opts.publicAccess !== "edit") {
+			throw new Error("--public-access is read or edit");
+		}
+		if (opts.publicApp && !opts.publicAccess) throw new Error("--public-app needs --public-access");
 		const root = path.resolve(dir);
 		out.intro("pushwork init");
 		out.task(opts.offline ? "Initializing" : "Connecting to sync server");
@@ -174,7 +187,12 @@ program
 				artifactDirectories: opts.artifactDir,
 				online: !opts.offline,
 				syncServer: opts.syncServer,
-				...(opts.keyhive && { keyhive: { serverAccess: opts.serverAccess } }),
+				...(opts.keyhive && {
+					keyhive: {
+						serverAccess: opts.serverAccess,
+						...(opts.publicAccess && { publicApp: opts.publicApp ?? DEFAULT_PUBLIC_APP, publicAccess: opts.publicAccess }),
+					},
+				}),
 			},
 			report,
 			warn,
@@ -349,7 +367,7 @@ keyhive
 	.action(async (contact, level) => {
 		if (contact === undefined) {
 			for (const m of await repoAccess(process.cwd())) {
-				const who = m.you ? "you" : m.server ? "server" : (m.name ?? m.id);
+				const who = m.you ? "you" : m.server ? "server" : m.app ? `public (${m.app})` : (m.name ?? m.id);
 				out.log(`${m.access}\t${who}${who === m.id ? "" : `\t${m.id}`}`);
 			}
 			return;
@@ -362,6 +380,76 @@ keyhive
 		await setContactAccess(process.cwd(), contact, level);
 		out.done();
 		out.success(level === "none" ? `${contact} has no access` : `${contact} can ${level}`);
+	});
+
+keyhive
+	.command("public")
+	.description("In a keyhive repo: what whoever has an app's key may do (read, edit), or stop sharing (none)")
+	.argument("<level>", "read, edit or none; holders get no more than the app's key gives")
+	.option("--app <app>", `Whose app key (default ${DEFAULT_PUBLIC_APP}); see \`pushwork keyhive apps\``)
+	.action(async (level, opts) => {
+		if (level !== "read" && level !== "edit" && level !== "none") throw new Error("public access is read, edit or none");
+		const app = opts.app ?? DEFAULT_PUBLIC_APP;
+		out.task(level === "none" ? `Stopping sharing with ${app}` : `Sharing it with ${app}`);
+		await setPublicAccess(process.cwd(), level, app);
+		out.done();
+		out.success(level === "none" ? `no longer shared with ${app}` : `whoever has ${app}'s key can ${level} it`);
+	});
+
+async function printApps() {
+	for (const a of await keyhiveApps()) {
+		const state = a.imported ? "key here" : "not fetched";
+		out.log(`${a.name}\t${state}${a.keyDoc ? `\t${a.keyDoc}` : ""}${a.builtIn ? "\tbuilt in" : ""}`);
+	}
+}
+
+const apps = keyhive
+	.command("apps")
+	.description("Apps' published keys: a repo shared with an app is readable by whoever has its key")
+	.action(printApps);
+
+apps
+	.command("ls")
+	.description("List the apps pushwork knows")
+	.action(printApps);
+
+apps
+	.command("add")
+	.description("Fetch an app's key from its key doc and keep it, so its public repos open here")
+	.argument("<name>", "The app's name")
+	.argument("<keyDoc>", "The app's key doc (an automerge: url); for a built-in app, its key replaces the one pushwork ships")
+	.option("--sync-server <url>", "Sync server to fetch the key doc from")
+	.action(async (name, keyDoc, opts) => {
+		const app = await addKeyhiveApp(name, keyDoc, opts.syncServer);
+		out.success(`added ${app.name}`);
+	});
+
+apps
+	.command("rm")
+	.description("Forget an app's key on this machine")
+	.argument("<name>")
+	.action(async name => {
+		await removeKeyhiveApp(name);
+		out.success(`removed ${name}`);
+	});
+
+apps
+	.command("create")
+	.description("Make an app owned by your identity, and publish its key in a new key doc")
+	.argument("<name>", "The app's name")
+	.option("--sync-server <url>", "Sync server to keep the key doc on")
+	.option("--edit", "Issue an edit key: holders can write to repos shared with the app at edit (read keys can't)")
+	.addHelpText(
+		"after",
+		`
+Your identity (~/.pushwork/key) owns the app: keep it, as only it can withdraw the key.
+Share the printed key doc url; others run \`pushwork keyhive apps add <name> <url>\`.`,
+	)
+	.action(async (name, opts) => {
+		out.task(`Publishing ${name}'s key`);
+		const app = await createKeyhiveApp(name, opts.syncServer, { edit: opts.edit });
+		out.done();
+		out.block("KEY DOC", app.keyDoc ?? "");
 	});
 
 const shape = program.command("shape").description("Manage installed document shapes");
