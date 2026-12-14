@@ -237,6 +237,15 @@ async function attach(opts: CloneOpts, mode: Attach, report: Reporter): Promise<
 	if (await configExists(root)) {
 		throw new Error(`pushwork already initialized at ${root}`);
 	}
+	// clone makes the directory match the url, which would delete files already there
+	if (mode === "clone") {
+		const present = (await fs.readdir(root).catch(() => [] as string[])).filter(name => name !== ".pushwork");
+		if (present.length > 0) {
+			throw new Error(
+				`${root} isn't empty; \`pushwork merge\` keeps its files and the url's, \`pushwork track\` keeps its files as they are`,
+			);
+		}
+	}
 	await fs.mkdir(pushworkDir(root), { recursive: true });
 
 	const server = opts.syncServer ?? DEFAULT_SERVER;

@@ -2,6 +2,7 @@
 "pushwork": patch
 ---
 
-Refuse unsafe writes from a repo's docs
+Refuse unsafe writes from a repo's docs and into existing directories
 
 - `clone`, `sync` and `merge` refuse a root doc that lists a path outside the repo (such as `../x`), and write nothing.
+- `clone` refuses a directory that already has files, and points to `merge` or `track`.

@@ -68,7 +68,7 @@ pushwork diff
 | Command | Description |
 | --- | --- |
 | `pushwork init [dir]` | Initialize pushwork in a directory (default `.`). |
-| `pushwork clone <url> <dir>` | Clone an `automerge:` URL into a directory. |
+| `pushwork clone <url> <dir>` | Clone an `automerge:` URL into a new or empty directory. For a directory that already has files, use `merge` or `track`. |
 | `pushwork track <url> [dir]` | Follow an `automerge:` URL from an existing directory without touching its files. The next `sync` pushes whatever differs, including files missing here as deletions, so check `status` first. |
 | `pushwork merge <url> [dir]` | Join an existing directory with an `automerge:` URL, keeping files from both sides: files only the URL has are written to disk, then local files are pushed. Where both have a file, the local copy wins. |
 | `pushwork migrate` | Upgrade a pushwork 2 repo in place (see below). |

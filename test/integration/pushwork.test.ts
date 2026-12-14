@@ -49,6 +49,21 @@ describe("untrusted root docs", () => {
 		expect(await exists(path.join(work, "inside", "escape.txt"))).toBe(false);
 		expect(await exists(path.join(b, "a.txt"))).toBe(false);
 	});
+
+	it("won't clone into a directory with files in it", async () => {
+		const a = path.join(work, "a");
+		await fs.mkdir(a);
+		await fs.writeFile(path.join(a, "a.txt"), "a");
+		await init(a);
+		const b = path.join(work, "b");
+		await fs.mkdir(b);
+		await fs.writeFile(path.join(b, "mine.txt"), "keep me");
+		const r = await pushworkExit(["clone", "--sync-server", server, await urlOf(a), b]);
+		expect(r.code).not.toBe(0);
+		expect(r.stderr + r.stdout).toMatch(/isn't empty.*pushwork merge/);
+		expect(await readText(path.join(b, "mine.txt"))).toBe("keep me");
+		expect(await exists(path.join(b, ".pushwork"))).toBe(false);
+	});
 });
 
 describe("pushwork", () => {
