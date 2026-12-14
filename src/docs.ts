@@ -250,7 +250,6 @@ export class Docs {
 		for (const [id, entry] of this.entries) {
 			if (entry.touched) await this.compact(id, entry.doc);
 		}
-		await this.node.disconnectAll();
 		await this.node.close();
 		this.node.free();
 	}
@@ -360,15 +359,19 @@ export class Docs {
 			return Promise.all(bytes.map((b, i) => codec.encode(id, metas[i].head, metas[i].boundary, b)));
 		};
 		const [commitBytes, fragmentBytes] = await Promise.all([encode(commits), encode(fragments)]);
-		await this.node.storeBatch(sid, {
-			commits: commits.map((m, i) => ({ head: m.head, parents: m.boundary, blob: commitBytes[i] })),
-			fragments: fragments.map((m, i) => ({
-				head: m.head,
-				boundary: m.boundary,
-				checkpoints: m.checkpoints.map(checkpoint),
-				blob: fragmentBytes[i],
-			})),
-		});
+		await this.node.add(
+			sid,
+			{
+				commits: commits.map((m, i) => ({ head: m.head, parents: m.boundary, blob: commitBytes[i] })),
+				fragments: fragments.map((m, i) => ({
+					head: m.head,
+					boundary: m.boundary,
+					checkpoints: m.checkpoints.map(checkpoint),
+					blob: fragmentBytes[i],
+				})),
+			},
+			{ sync: "localOnly" },
+		);
 	}
 
 	// synced means a round where nothing moved either way; a server that keeps asking is refusing our writes.

@@ -3,9 +3,9 @@ import type { Transport } from "@automerge/automerge-subduction";
 /**
  * A Subduction transport over Node's built-in WebSocket.
  *
- * automerge-subduction 0.23's own client (`connectDiscover`) closes the socket after
- * a sync round that sends a few dozen commits or more, so every later round fails.
- * Handing Subduction a transport of our own avoids that.
+ * Subduction's own WebSocket client closes the socket when more than 64 messages
+ * arrive in one read, as they do in a sync round of a few dozen commits. This one
+ * queues without a bound.
  */
 export async function openWebSocket(url: string, signal?: AbortSignal): Promise<Transport> {
 	const ws = new WebSocket(url);

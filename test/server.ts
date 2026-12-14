@@ -63,7 +63,6 @@ export async function startServer(policy?: Policy): Promise<{ url: string; stall
 		async close() {
 			for (const ws of wss.clients) ws.terminate();
 			await new Promise(resolve => wss.close(resolve));
-			await node.disconnectAll();
 			await node.close();
 			node.free();
 		},

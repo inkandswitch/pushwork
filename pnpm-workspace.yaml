@@ -11,4 +11,4 @@ allowBuilds:
 # instance in the tree (ADR-021). Lives here, not in package.json's `pnpm`
 # field, which pnpm >=10.3 ignores.
 overrides:
-  "@automerge/automerge": 3.3.0-fragments.2
+  "@automerge/automerge": 3.5.0

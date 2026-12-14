@@ -4,7 +4,7 @@
 
 Sync with Subduction directly instead of through automerge-repo
 
-- Built on `@automerge/automerge-subduction` 0.23 and `@automerge/automerge` 3.5, with no automerge-repo dependency.
+- Built on `@automerge/automerge-subduction` 0.24 and `@automerge/automerge` 3.5, with no automerge-repo dependency.
 - Storage moves to `.pushwork/storage/` in the sedimentree layout and config is version 6. `pushwork migrate` upgrades an old repo in place: it keeps the old `.pushwork` in `.pushwork/pushwork_migration_backup_safe_to_delete/` and fetches the repo from the server, pushing nothing until the next `sync`.
 - New `pushwork track <url> [dir]` follows a URL from an existing directory without touching its files, and `pushwork merge <url> [dir]` joins the two, keeping files from both sides (local wins).
 - The legacy sync3 backend is gone, along with `--legacy` and `--no-sub`. Repos still on it have to be re-initialized.

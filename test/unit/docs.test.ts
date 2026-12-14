@@ -398,9 +398,7 @@ describe("Docs online", () => {
 
 	// The server sees a fragment cover the commits before it only when the fragment's head
 	// reached it first; otherwise it sends compacted commits back on every sync.
-	// Subduction 0.23 sends a compacted doc's covered commits back: a server that got the commits
-	// before the fragment prunes the fragment head, which is where its coverage walk starts.
-	// Upstream bug (see the subduction handoff); remove .fails once a release fixes it.
+	// Fails until Subduction stops sending a compacted doc's covered commits back (.ignore/FIXME.md).
 	it.fails("gets nothing back when it syncs a compacted doc", async () => {
 		const server = inject("server");
 		const dir = await tmp();
@@ -418,9 +416,7 @@ describe("Docs online", () => {
 		await again.close();
 	});
 
-	// Subduction 0.23 sends a compacted doc's covered commits back: a server that got the commits
-	// before the fragment prunes the fragment head, which is where its coverage walk starts.
-	// Upstream bug (see the subduction handoff); remove .fails once a release fixes it.
+	// Fails until Subduction stops sending a compacted doc's covered commits back (.ignore/FIXME.md).
 	it.fails("does not count a head saved during a sync as sent", async () => {
 		const server = inject("server");
 		const dir = await tmp();

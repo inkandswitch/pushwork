@@ -26,7 +26,7 @@ describe("test server", () => {
 		const doc = A.from({ hello: "world" });
 		const [meta] = A.getFragmentMetadata(doc, 0);
 		const [bytes] = A.bundleFragmentMetadata(doc, [meta]);
-		await a.storeBatch(sid, { commits: [{ head: meta.head, parents: [], blob: bytes }] });
+		await a.add(sid, { commits: [{ head: meta.head, parents: [], blob: bytes }] }, { sync: "localOnly" });
 
 		const push = await a.syncWithPeer(peerA, sid, { timeoutMilliseconds: 3000 });
 		expect(push.success).toBe(true);
@@ -39,7 +39,6 @@ describe("test server", () => {
 		expect(A.loadIncremental(A.init<{ hello: string }>(), blob).hello).toBe("world");
 
 		for (const node of [a, b]) {
-			await node.disconnectAll();
 			await node.close();
 			node.free();
 		}

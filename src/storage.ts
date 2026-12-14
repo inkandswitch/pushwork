@@ -214,6 +214,11 @@ export class FsStorage implements SedimentreeStorage, SentStorage {
 		return this.readAll(this.commits(id));
 	}
 
+	// exactly the records loadAllCommits returns, so the blob is still read to check it
+	async loadAllCommitMetas(id: SedimentreeId): Promise<Uint8Array[]> {
+		return (await this.readAll(this.commits(id))).map(r => r.signed);
+	}
+
 	async deleteCommit(id: SedimentreeId, head: CommitId) {
 		await fs.rm(path.join(this.commits(id), head), { recursive: true, force: true });
 	}
@@ -237,6 +242,10 @@ export class FsStorage implements SedimentreeStorage, SentStorage {
 
 	loadAllFragments(id: SedimentreeId): Promise<StoredFragment[]> {
 		return this.readAll(this.fragments(id));
+	}
+
+	async loadAllFragmentMetas(id: SedimentreeId): Promise<Uint8Array[]> {
+		return (await this.readAll(this.fragments(id))).map(r => r.signed);
 	}
 
 	async deleteFragment(id: SedimentreeId, head: CommitId) {

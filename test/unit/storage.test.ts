@@ -41,9 +41,13 @@ async function walk(dir: string): Promise<string[]> {
 async function store(storage: FsStorage) {
 	const node = new Subduction({ signer: createMemorySigner(seed), storage });
 	for (const c of changes) {
-		await node.storeCommit(sid(), { head: c.hash, parents: c.deps, blob: c.bytes });
+		await node.add(sid(), { commits: [{ head: c.hash, parents: c.deps, blob: c.bytes }] }, { sync: "localOnly" });
 	}
-	await node.storeFragment(sid(), { head: A.getHeads(doc)[0], boundary: [], checkpoints: [], blob: A.save(doc) });
+	await node.add(
+		sid(),
+		{ fragments: [{ head: A.getHeads(doc)[0], boundary: [], checkpoints: [], blob: A.save(doc) }] },
+		{ sync: "localOnly" },
+	);
 	await node.close();
 	node.free();
 }

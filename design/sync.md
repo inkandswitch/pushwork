@@ -74,9 +74,6 @@ The server's heads are sedimentree heads (loose commits and fragment heads), not
 
 Each document is a sedimentree: loose commits plus fragments that cover runs of history. `save` writes the commits and fragments Automerge reports that aren't on disk yet. On close, every document that was saved or received data this run is compacted: blobs on disk that the live fragment set no longer needs are deleted, provided everything in that set is already on disk.
 
-> [!NOTE]
-> Subduction 0.23 sends a compacted document's covered commits back when the server got them as loose commits before the fragment that covers them, which is the usual order. The result is still correct, and the next close compacts them away again, but it costs bandwidth on documents with long histories. It is an upstream bug; two tests in `test/unit/docs.test.ts` are marked `it.fails` until a release fixes it.
-
 ## Offline commands
 
 `save`, `status`, `diff`, `heads`, `cut`, `paste` and `snarfs` never open a connection. The next `sync` publishes whatever they produced.
