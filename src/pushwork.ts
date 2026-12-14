@@ -692,7 +692,8 @@ async function syncWorkdir(cwd: string, report: Reporter, warn: Warn): Promise<S
 				if (server?.url) {
 					conflictBase.set(p, { url: stripHeads(server.url), heads: encodeHeads(await docs.heads(server.url)) });
 				}
-				await writeFileAtomic(path.join(root, fromPosix(p)), d.disk);
+				// in place, not via a temp file: the file keeps its url xattr and its mode
+				await writeFileMkdir(path.join(root, fromPosix(p)), d.disk);
 			}
 		}
 
