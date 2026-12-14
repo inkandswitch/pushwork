@@ -37,11 +37,11 @@ describe("merge3", () => {
 		for (const b of ALL) {
 			for (const o of ALL) {
 				for (const t of ALL) {
-					const ot = merge3(b, o, t);
-					const to = merge3(b, t, o);
-					expect(to.conflicts).toBe(ot.conflicts);
-					if (ot.conflicts === 0) expect(to.text).toBe(ot.text);
-					else expect(hasConflictMarkers(ot.text)).toBe(true);
+					const oursFirst = merge3(b, o, t);
+					const theirsFirst = merge3(b, t, o);
+					expect(theirsFirst.conflicts).toBe(oursFirst.conflicts);
+					if (oursFirst.conflicts === 0) expect(theirsFirst.text).toBe(oursFirst.text);
+					else expect(hasConflictMarkers(oursFirst.text)).toBe(true);
 				}
 			}
 		}
