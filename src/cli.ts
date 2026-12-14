@@ -2,6 +2,7 @@
 import "./log.js"; // sets up DEBUG=true → DEBUG=* before anything else
 import * as path from "path";
 import { Command } from "@commander-js/extra-typings";
+import { addContact, listContacts, removeContact } from "./contacts.js";
 import type { SyncReport } from "./docs.js";
 import { log } from "./log.js";
 import { out } from "./output.js";
@@ -12,14 +13,17 @@ import {
 	diff,
 	heads,
 	init,
+	keyhiveInfo,
 	listShapes,
 	merge,
 	migrate,
 	pasteSnarf,
 	plural,
 	removeShape,
+	repoAccess,
 	type RepoSummary,
 	save,
+	setContactAccess,
 	shapeInstall,
 	showSnarfs,
 	status,
@@ -288,6 +292,76 @@ program
 			);
 		}
 		out.outro("Done");
+	});
+
+const keyhive = program
+	.command("keyhive")
+	.description("Show your keyhive id and contact card, for others to give you access to their repos")
+	.addHelpText(
+		"after",
+		`
+Your card is printed on its own line, so it can be captured: \`pushwork keyhive --quiet\`.
+Someone saves it with \`pushwork keyhive contacts add <name> <card>\` and gives you
+access with \`pushwork keyhive access <name> read\` in their repo.`,
+	)
+	.action(async () => {
+		const info = await keyhiveInfo();
+		out.obj({ "Your id": info.id });
+		out.info("Your contact card:");
+		out.log(info.card);
+	});
+
+const contacts = keyhive.command("contacts").description("Keyhive contact cards by name, for giving access");
+
+contacts
+	.command("add")
+	.description("Save someone's contact card under a name")
+	.argument("<name>", "What to call them")
+	.argument("<card>", "Their contact card (what `pushwork keyhive` printed for them), a file holding it, or an http(s) url")
+	.action(async (name, card) => {
+		const contact = await addContact(name, card);
+		out.success(`saved ${contact.name} (${contact.id})`);
+	});
+
+contacts
+	.command("ls")
+	.description("List saved contacts")
+	.action(async () => {
+		const all = await listContacts();
+		if (!all.length) out.info("no contacts; add one with `pushwork keyhive contacts add <name> <card>`");
+		for (const c of all) out.log(`${c.name}\t${c.id}`);
+	});
+
+contacts
+	.command("rm")
+	.description("Forget a contact (their access to repos doesn't change)")
+	.argument("<name>")
+	.action(async name => {
+		await removeContact(name);
+		out.success(`removed ${name}`);
+	});
+
+keyhive
+	.command("access")
+	.description("In a keyhive repo: who has access, or set what a contact may do")
+	.argument("[contact]", "A saved contact's name")
+	.argument("[level]", `What they may do: ${ACCESS_LEVELS.join(", ")}, or none to revoke`)
+	.action(async (contact, level) => {
+		if (contact === undefined) {
+			for (const m of await repoAccess(process.cwd())) {
+				const who = m.you ? "you" : m.server ? "server" : (m.name ?? m.id);
+				out.log(`${m.access}\t${who}${who === m.id ? "" : `\t${m.id}`}`);
+			}
+			return;
+		}
+		if (level === undefined) throw new Error("give a level too: pushwork keyhive access <contact> <level>");
+		if (level !== "none" && !isAccessLevel(level)) {
+			throw new Error(`level must be one of ${ACCESS_LEVELS.join(", ")} or none`);
+		}
+		out.task(level === "none" ? `Revoking ${contact}'s access` : `Giving ${contact} ${level}`);
+		await setContactAccess(process.cwd(), contact, level);
+		out.done();
+		out.success(level === "none" ? `${contact} has no access` : `${contact} can ${level}`);
 	});
 
 const shape = program.command("shape").description("Manage installed document shapes");

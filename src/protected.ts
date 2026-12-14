@@ -11,6 +11,7 @@
 import bs58check from "bs58check";
 import {
 	ChangeId,
+	ContactCard,
 	DocumentId as KeyhiveDocumentId,
 	Encrypted,
 	GroupId,
@@ -64,6 +65,57 @@ export const canRead = (hive: Hive, id: DocumentId) => hive.run(() => hive.keyhi
 /** Whether this machine's identity can write `id`. */
 export const canWrite = (hive: Hive, id: DocumentId) =>
 	hive.run(async () => (await hive.keyhive.accessForDoc(new Identifier(hive.id), docId(id)))?.atLeast(Power.edit()) ?? false);
+
+/** A contact card in base64, as `pushwork keyhive` prints it; throws if it isn't one. */
+export const parseCard = (card: string) => ContactCard.fromBytes(new Uint8Array(Buffer.from(card.trim(), "base64")));
+export const cardText = (card: ContactCard) => b64(card.toBytes());
+/** A card's holder's keyhive id, base64. */
+export const cardId = (card: string) => b64(parseCard(card).id.toBytes());
+
+/** Give `card`'s holder `level` on `group`, replacing what it had; "none" revokes it. */
+export async function setMember(hive: Hive, group: string, card: ContactCard, level: AccessLevel | "none") {
+	await hive.run(async () => {
+		if (!(await hive.keyhive.hasIndividual(card.individualId))) await hive.keyhive.receiveContactCard(card);
+	});
+	await setAccess(hive, group, card.id, level);
+}
+
+/** Give `who` (an individual, or a group such as an app's Anyone) `level` on `group`; "none" revokes it. */
+export const setAccess = (hive: Hive, group: string, who: Identifier, level: AccessLevel | "none") =>
+	hive.run(async () => {
+		const { keyhive } = hive;
+		const membered = MemberedId.group(groupId(group));
+		const want = hex(who.toBytes());
+		const current = (await (await keyhive.getGroup(groupId(group)))?.members())?.find(m => hex(m.who.toBytes()) === want);
+		const had = current && accessLevel(current.can);
+		if (had === level || (!had && level === "none")) return;
+		if (had) await keyhive.revokeMember(who, true, membered);
+		if (level !== "none") await keyhive.addMember(who, membered, Power.fromString(level));
+	});
+
+/** A direct member of a repo's group: its keyhive id (base64) and access. */
+export type Member = { id: string; access: AccessLevel };
+
+export const members = (hive: Hive, group: string) =>
+	hive.run(async (): Promise<Member[]> => {
+		const g = await hive.keyhive.getGroup(groupId(group));
+		if (!g) throw new Error(`keyhive doesn't know group ${group}`);
+		return (await g.members()).map(m => ({ id: b64(m.who.toBytes()), access: accessLevel(m.can) }));
+	});
+
+/** The docs `group` is a member of: every doc of its repo this hive knows. */
+export const groupDocs = (hive: Hive, group: string) =>
+	hive.run(async () => {
+		const out: DocumentId[] = [];
+		for (const { doc } of await hive.keyhive.reachableDocs()) {
+			if ((await doc.members()).some(m => hex(m.who.toBytes()) === group)) {
+				out.push(bs58check.encode(doc.docId.toBytes()) as DocumentId);
+			}
+		}
+		return out;
+	});
+
+const accessLevel = (p: Power) => p.toString().toLowerCase() as AccessLevel;
 
 /** Encrypts each blob to its doc, and decrypts a doc's blobs together. */
 export function codec(hive: Hive): Codec {
@@ -138,3 +190,4 @@ export const docId = (id: DocumentId) => new KeyhiveDocumentId(bs58check.decode(
 export const groupId = (group: string) => new GroupId(new Uint8Array(Buffer.from(group, "hex")));
 const changeId = (head: string) => new ChangeId(new Uint8Array(Buffer.from(head, "hex")));
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");

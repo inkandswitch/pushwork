@@ -5,11 +5,14 @@ export {
 	diff,
 	heads,
 	init,
+	keyhiveInfo,
 	merge,
 	migrate,
 	nuclearizeRepo,
 	pasteSnarf,
+	repoAccess,
 	save,
+	setContactAccess,
 	shapeInstall,
 	showSnarfs,
 	status,
@@ -18,15 +21,18 @@ export {
 	url,
 } from "./pushwork.js";
 export type {
+	AccessEntry,
 	Change,
 	Diff,
 	HeadsEntry,
+	KeyhiveInfo,
 	Reporter,
 	RepoSummary,
 	SyncResult,
 	SyncSummary,
 	Warn,
 } from "./pushwork.js";
+export { addContact, type Contact, listContacts, removeContact } from "./contacts.js";
 export { ACCESS_LEVELS, type AccessLevel } from "./protected.js";
 export type { Docs, SyncReport } from "./docs.js";
 export {

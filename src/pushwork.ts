@@ -12,6 +12,7 @@ import {
 	storageDir,
 	writeConfig,
 } from "./config.js";
+import { contactCard, listContacts } from "./contacts.js";
 import { Docs, type SyncReport } from "./docs.js";
 import { byteEq, type FileTree, walkDir, writeFileAtomic, writeFileMkdir } from "./fs-tree.js";
 import { loadIgnore } from "./ignore.js";
@@ -23,11 +24,17 @@ import {
 	type AccessLevel,
 	canRead,
 	canWrite,
+	cardText,
 	codec,
 	createGroup,
 	docId,
+	groupDocs,
 	groupOf,
+	type Member,
+	members,
 	newIdIn,
+	parseCard,
+	setMember,
 } from "./protected.js";
 import { loadCustomShape } from "./shapes/custom.js";
 import {
@@ -62,6 +69,7 @@ import {
 	isProtected,
 	isValidAutomergeUrl,
 	parseAutomergeUrl,
+	stringifyAutomergeUrl,
 	stripHeads,
 } from "./url.js";
 import { readUrlAttr, writeUrlAttrs } from "./xattr.js";
@@ -1247,3 +1255,81 @@ async function pruneEmptyDirs(root: string, relDir: string): Promise<void> {
 export const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
 export { listShapes, removeShape };
+
+// ---- keyhive identity and access
+
+export type KeyhiveInfo = {
+	/** This machine's keyhive id (base64). */
+	id: string;
+	/** A contact card for it, for others to give you access with (base64). */
+	card: string;
+};
+
+/** This machine's keyhive id and a contact card for it. */
+export async function keyhiveInfo(): Promise<KeyhiveInfo> {
+	// each card carries a fresh share key, so the hive is opened to be written back
+	const hive = await openHive(await loadSeed());
+	try {
+		const card = await hive.run(() => hive.keyhive.contactCard());
+		return { id: Buffer.from(hive.id).toString("base64"), card: cardText(card) };
+	} finally {
+		await hive.close();
+	}
+}
+
+/** This keyhive repo, online and with its group, for changing or reading who has access. */
+async function openKeyhiveRepo(cwd: string) {
+	const repo = await openRepo(cwd, { online: true });
+	const fail = async (message: string): Promise<never> => {
+		await repo.docs.close();
+		throw new Error(message);
+	};
+	if (!repo.hive) return fail("not a keyhive repo");
+	if (!repo.group) return fail("this machine's keyhive doesn't know this repo's group, so it can't change who has access");
+	if (!repo.docs.online) return fail(`could not connect to the sync server: ${repo.docs.report().error}`);
+	return repo as typeof repo & { hive: Hive; group: string };
+}
+
+/** What the contact named `name` may do in this keyhive repo; "none" revokes their access. */
+export async function setContactAccess(cwd: string, name: string, level: AccessLevel | "none"): Promise<void> {
+	const card = parseCard(await contactCard(name));
+	const { docs, hive, group } = await openKeyhiveRepo(cwd);
+	try {
+		await setMember(hive, group, card, level);
+		// A new member can only open what's encrypted after they joined, back through the
+		// keys each change carries for its predecessors. Give every document a change under
+		// the new keys, so they can read the whole history.
+		if (level !== "none" && level !== "relay") {
+			for (const id of await groupDocs(hive, group)) await docs.touch(stringifyAutomergeUrl(id));
+		}
+		await docs.sync();
+	} finally {
+		await docs.close();
+	}
+}
+
+export type AccessEntry = Member & {
+	name?: string;
+	you: boolean;
+	server: boolean;
+};
+
+/** Who has access to this keyhive repo, named from contacts where possible. */
+export async function repoAccess(cwd: string): Promise<AccessEntry[]> {
+	const { config, docs, hive, group } = await openKeyhiveRepo(cwd);
+	try {
+		const server = await fetchServerCard(config.syncServer ?? DEFAULT_SERVER)
+			.then(card => Buffer.from(card.id.toBytes()).toString("base64"))
+			.catch(() => undefined);
+		const names = new Map((await listContacts()).map(c => [c.id, c.name]));
+		const you = Buffer.from(hive.id).toString("base64");
+		return (await members(hive, group)).map(m => ({
+			...m,
+			name: names.get(m.id),
+			you: m.id === you,
+			server: m.id === server,
+		}));
+	} finally {
+		await docs.close();
+	}
+}

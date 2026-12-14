@@ -3,6 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { createMemorySigner, createMemoryStorage } from "@automerge/automerge-subduction";
 import { ChangeId, MemberedId, Power } from "@keyhive/keyhive";
+import { readCard } from "../../src/contacts";
 import { Docs } from "../../src/docs";
 import {
 	contactCardUrl,
@@ -71,6 +72,19 @@ describe("openHive", () => {
 		const reader = await openHive(seed(), { file, reader: true });
 		await reader.close();
 		await expect(fs.access(file)).rejects.toThrow();
+	});
+});
+
+describe("readCard", () => {
+	it("takes a card as itself, even one that looks like a path, or from a file", async () => {
+		const hive = await inMemoryHive();
+		let card = "";
+		while (!card.includes("/")) card = Buffer.from((await hive.run(() => hive.keyhive.contactCard())).toBytes()).toString("base64");
+		expect(await readCard(card)).toBe(card);
+		const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "pushwork-card-")), "card.txt");
+		await fs.writeFile(file, card + "\n");
+		expect(await readCard(file)).toBe(card);
+		await expect(readCard("not a card")).rejects.toThrow(/not a keyhive contact card/);
 	});
 });
 

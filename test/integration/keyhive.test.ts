@@ -20,12 +20,14 @@ describe("keyhive repos", () => {
 	let work: string;
 	let alice: NodeJS.ProcessEnv;
 	let bob: NodeJS.ProcessEnv;
+	let laptop: NodeJS.ProcessEnv;
 
 	beforeEach(async () => {
 		work = tmp.dirSync({ unsafeCleanup: true }).name;
-		for (const who of ["alice", "bob"]) await fs.mkdir(path.join(work, who, "home"), { recursive: true });
+		for (const who of ["alice", "bob", "laptop"]) await fs.mkdir(path.join(work, who, "home"), { recursive: true });
 		alice = homeEnv(path.join(work, "alice", "home"));
 		bob = homeEnv(path.join(work, "bob", "home"));
+		laptop = homeEnv(path.join(work, "laptop", "home"));
 	});
 
 	async function aliceRepo(files: Record<string, string> = { "hello.txt": "hello" }) {
@@ -86,12 +88,127 @@ describe("keyhive repos", () => {
 		expect(await exists(path.join(target, ".pushwork"))).toBe(false);
 	});
 
+	// what `pushwork keyhive` prints on its own line: the card
+	const cardOf = async (env: NodeJS.ProcessEnv) => (await pushwork(["--quiet", "keyhive"], work, env)).stdout.trim();
+
+	it("gives a contact read, then edit", async () => {
+		const { dir, url } = await aliceRepo({ "notes.md": "from alice" });
+		await pushwork(["keyhive", "contacts", "add", "bob", await cardOf(bob)], work, alice);
+		await pushwork(["keyhive", "access", "bob", "read"], dir, alice);
+
+		const access = (await pushwork(["keyhive", "access"], dir, alice)).stdout;
+		expect(access).toMatch(/^admin\tyou/m);
+		expect(access).toMatch(/^read\tbob\t/m);
+		expect(access).toMatch(/^relay\tserver/m);
+
+		const copy = path.join(work, "bob", "repo");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		expect(await userFiles(copy)).toEqual(await userFiles(dir));
+
+		// a reader can't push an edit
+		await fs.writeFile(path.join(copy, "notes.md"), "from bob");
+		const refused = await pushworkExit(["sync"], copy, bob);
+		expect(refused.code).not.toBe(0);
+		expect(refused.stderr + refused.stdout).toMatch(/read-only repo/);
+
+		await pushwork(["keyhive", "access", "bob", "edit"], dir, alice);
+		await pushwork(["sync"], copy, bob);
+		await pushwork(["sync"], dir, alice);
+		expect(await readText(path.join(dir, "notes.md"))).toBe("from bob");
+	});
+
 	it("needs the server to make one", async () => {
 		const dir = path.join(work, "alice", "offline");
 		await fs.mkdir(dir, { recursive: true });
 		const r = await pushworkExit(["init", "--keyhive", "--offline"], dir, alice);
 		expect(r.code).not.toBe(0);
 		expect(r.stderr + r.stdout).toMatch(/--keyhive needs the sync server/);
+	});
+
+	it("revokes read, and gives it back", async () => {
+		const { dir, url } = await aliceRepo({ "notes.md": "v1" });
+		await pushwork(["keyhive", "contacts", "add", "bob", await cardOf(bob)], work, alice);
+		await pushwork(["keyhive", "access", "bob", "read"], dir, alice);
+		const copy = path.join(work, "bob", "repo");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		expect(await readText(path.join(copy, "notes.md"))).toBe("v1");
+
+		// revoked: what Alice writes next doesn't reach Bob
+		await pushwork(["keyhive", "access", "bob", "none"], dir, alice);
+		expect((await pushwork(["keyhive", "access"], dir, alice)).stdout).not.toMatch(/\tbob\t/);
+		await fs.writeFile(path.join(dir, "notes.md"), "v2, after the revocation");
+		await pushwork(["sync"], dir, alice);
+		const cut = await pushworkExit(["sync"], copy, bob);
+		expect(cut.code).not.toBe(0);
+		expect(cut.stderr + cut.stdout).toMatch(/no longer have access/);
+		expect(await readText(path.join(copy, "notes.md"))).toBe("v1");
+
+		// given back: Bob catches up, including what was written while he was out
+		await pushwork(["keyhive", "access", "bob", "read"], dir, alice);
+		await pushwork(["sync"], copy, bob);
+		expect(await readText(path.join(copy, "notes.md"))).toBe("v2, after the revocation");
+	});
+
+	it("leaves a reader's clean sync of a repo with artifacts synced", async () => {
+		const { dir, url } = await aliceRepo({ "notes.md": "notes" });
+		await fs.mkdir(path.join(dir, "dist"));
+		await fs.writeFile(path.join(dir, "dist", "app.js"), "built");
+		await pushwork(["sync"], dir, alice);
+		await pushwork(["keyhive", "contacts", "add", "bob", await cardOf(bob)], work, alice);
+		// granting touches every doc, so the artifact's heads move past the root's pin
+		await pushwork(["keyhive", "access", "bob", "read"], dir, alice);
+		const copy = path.join(work, "bob", "repo");
+		// a reader can't write the root, so its sync must leave the root as the clone found it
+		const rootHeads = (stdout: string) => /^root\t\S+\t(.*)$/m.exec(stdout)?.[1];
+		const cloned = rootHeads((await pushwork(["--porcelain", "clone", "--sync-server", server.url, url, copy], work, bob)).stdout);
+		expect(cloned).toBeTruthy();
+		const sync = await pushwork(["--porcelain", "sync"], copy, bob);
+		expect(sync.stdout).toContain("sync\tsynced");
+		expect(rootHeads(sync.stdout)).toBe(cloned);
+	});
+
+	it("takes edit away, and gives it back", async () => {
+		const { dir, url } = await aliceRepo({ "notes.md": "from alice" });
+		await pushwork(["keyhive", "contacts", "add", "bob", await cardOf(bob)], work, alice);
+		await pushwork(["keyhive", "access", "bob", "edit"], dir, alice);
+		const copy = path.join(work, "bob", "repo");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		await fs.writeFile(path.join(copy, "notes.md"), "bob's first edit");
+		await pushwork(["sync"], copy, bob);
+		await pushwork(["sync"], dir, alice);
+		expect(await readText(path.join(dir, "notes.md"))).toBe("bob's first edit");
+
+		await pushwork(["keyhive", "access", "bob", "read"], dir, alice);
+		await fs.writeFile(path.join(copy, "notes.md"), "bob's second edit");
+		const refused = await pushworkExit(["sync"], copy, bob);
+		expect(refused.stderr + refused.stdout).toMatch(/read-only repo/);
+		await pushwork(["sync"], dir, alice);
+		expect(await readText(path.join(dir, "notes.md"))).toBe("bob's first edit");
+
+		await pushwork(["keyhive", "access", "bob", "edit"], dir, alice);
+		await pushwork(["sync"], copy, bob);
+		await pushwork(["sync"], dir, alice);
+		expect(await readText(path.join(dir, "notes.md"))).toBe("bob's second edit");
+	});
+
+	it("lets a second device, with its own key, run the repo", async () => {
+		const { dir, url } = await aliceRepo({ "notes.md": "from the desktop" });
+		await pushwork(["keyhive", "contacts", "add", "laptop", await cardOf(laptop)], work, alice);
+		await pushwork(["keyhive", "access", "laptop", "admin"], dir, alice);
+
+		const onLaptop = path.join(work, "laptop", "repo");
+		await pushwork(["clone", "--sync-server", server.url, url, onLaptop], work, laptop);
+		await fs.writeFile(path.join(onLaptop, "notes.md"), "from the laptop");
+		await pushwork(["sync"], onLaptop, laptop);
+		await pushwork(["sync"], dir, alice);
+		expect(await readText(path.join(dir, "notes.md"))).toBe("from the laptop");
+
+		// as admin, the laptop gives someone else access
+		await pushwork(["keyhive", "contacts", "add", "bob", await cardOf(bob)], work, laptop);
+		await pushwork(["keyhive", "access", "bob", "read"], onLaptop, laptop);
+		const copy = path.join(work, "bob", "repo");
+		await pushwork(["clone", "--sync-server", server.url, url, copy], work, bob);
+		expect(await readText(path.join(copy, "notes.md"))).toBe("from the laptop");
 	});
 
 	it("reads its status offline", async () => {
