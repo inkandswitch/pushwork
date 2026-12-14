@@ -85,6 +85,7 @@ pushwork diff
 | `pushwork snarfs` (alias `clipboard`) | List stashed change sets, newest first. |
 | `pushwork shape install <source>` | Install a shape from a file, an `http(s)://` url or an `automerge:` file doc, so `--shape <name>` can use it. `--name` picks the name (default: the source's file name). |
 | `pushwork shape list` / `shape remove <name>` | List or remove installed shapes. |
+| `pushwork keyhive …` | Your keyhive id and contact card, contacts, access to keyhive repos, and apps' keys (see [Keyhive](#keyhive)). |
 | `pushwork version` | Print pushwork and Automerge package versions. |
 
 ### Global options
@@ -106,6 +107,10 @@ These apply to every command:
 | `--artifact-dir <dir>` | both | Directory stored as immutable, heads-pinned content. Repeatable. Defaults to `dist`. |
 | `--sync-server <url>` | both | Server for document data, saved in the repo's config. Defaults to `wss://subduction.sync.inkandswitch.com`. |
 | `--offline` | init | Create the repo without contacting the server. The next `sync` publishes it. |
+| `--keyhive` | init | Protect the repo with keyhive (see [Keyhive](#keyhive)): only you can read it, until you give others access. |
+| `--server-access <level>` | init | With `--keyhive`: what the sync server may do. Defaults to `relay`: store and forward, not read. |
+| `--public-access <level>` | init | With `--keyhive`: `read` or `edit`, for whoever has an app's key. |
+| `--public-app <app>` | init | With `--public-access`: whose key. Defaults to `patchwork`. |
 
 On `clone`, the shape is normally chosen from the root doc itself (`@patchwork.type` of `directory` → `vfs`, `folder` → `patchwork-folder`); `--shape` is only the fallback when the type isn't recognized.
 
@@ -122,6 +127,86 @@ On `clone`, the shape is normally chosen from the root doc itself (`@patchwork.t
 | `SYNCED` | The server has every document in the tree, and you have everything it has. |
 | `PENDING` | Some documents weren't confirmed by the server (`--porcelain` lists them). The next `sync` retries them. |
 | `OFFLINE` | The server couldn't be reached. Local changes are saved and go out on the next `sync`. |
+
+## Keyhive
+
+`pushwork init --keyhive` makes a repo whose documents are encrypted with [keyhive](https://github.com/inkandswitch/keyhive). The repo gets a keyhive group that you own; every document is made in that group, and its contents are encrypted before they leave your machine. The sync server is given `relay` on the group, so it stores and forwards what it can't read. Nobody else can read the repo until you give them access. A keyhive repo's URL is longer, because its id is a keyhive document id, and that's how pushwork tells it apart.
+
+```sh
+pushwork init --keyhive
+```
+
+### Sharing with someone
+
+Each person has a contact card: `pushwork keyhive` prints yours. Save someone's under a name, then give that name access:
+
+```sh
+pushwork keyhive                            # on their machine: prints their card
+pushwork keyhive contacts add bob <card>    # on yours
+pushwork keyhive access bob read            # in your repo: bob can clone and read it
+pushwork keyhive access                     # who has access
+```
+
+| Level | Means |
+| --- | --- |
+| `relay` | Store and forward the repo's documents, not read them. |
+| `read` | Clone and read. `sync` only pulls, and refuses while there are local edits (`pushwork cut` them first). |
+| `edit` | Read and write. |
+| `admin` | Edit, and change who has access. |
+| `none` | Take access away. |
+
+Giving someone read or more adds a change to every document, so they can read the history from before they joined. Cloning a repo you can't read fails with an error saying so, and so does syncing one whose access you've lost; your files are left as they were.
+
+A second device is a second identity: run `pushwork keyhive` there, save its card as a contact on the first, and give it `admin` (or what it should have).
+
+### Making it public
+
+Public access goes through an app's published key. Each app has a key that its users import; a repo shared with an app is open to whoever has that app's key, and to nobody else.
+
+```sh
+pushwork init --keyhive --public-access read --public-app <app>   # public from the start
+pushwork keyhive public edit --app <app>                         # or later, read or edit; `none` stops it
+```
+
+Key holders get the lesser of what the repo shares and what the app's key gives: an app's key is a read key or an edit key.
+
+The default app is `patchwork`. Its read key ships with pushwork, so repos public to it open with no setup.
+
+| Command | Description |
+| --- | --- |
+| `pushwork keyhive apps` | List the apps pushwork knows, and whether their keys are on this machine. |
+| `pushwork keyhive apps add <name> <key-doc>` | Fetch an app's key from its key doc (an `automerge:` url) and keep it. For a built-in app, this key replaces the one pushwork ships. |
+| `pushwork keyhive apps rm <name>` | Forget an app's key. |
+| `pushwork keyhive apps create <name> [--edit]` | Make an app owned by your identity, and publish its key in a new key doc: a read key, or with `--edit` an edit key. Keep your identity: only it can withdraw the key. |
+
+#### Rotating a built-in app's key
+
+A built-in app's key (`APPS` in `src/apps.ts`) comes from an identity that exists only while `scripts/app-key.ts` runs. Nobody holds anything that can withdraw the key, so it is replaced instead. To rotate it:
+
+1. Make a new key. Add `--edit` for an edit key:
+
+   ```sh
+   node node_modules/tsx/dist/cli.mjs scripts/app-key.ts
+   ```
+
+2. In `APPS`, move the app's `key` to the start of its `retired` list, and put the new key in `key`.
+3. Release pushwork, with a changeset.
+
+The new release imports only the new key. A repo stays shared with the old key until one of its admins runs `pushwork keyhive public <read|edit|none>` with the new release. That shares the repo with the new key and takes the retired keys off it. `pushwork keyhive access` shows a retired key as `public (<app>, retired key)`.
+
+> [!WARNING]
+> Taking an old key off a repo stops it reading what is written after that. Anything it could read before stays readable to whoever kept the key.
+
+### What's kept where
+
+| Path | Contents |
+| --- | --- |
+| `~/.pushwork/key` | Your signing key, for keyhive and for sync. Keep it: it's what gives you access to your keyhive repos. |
+| `~/.pushwork/hive/archive` | Your keyhive state, shared by every repo on the machine. One command at a time writes it; `status`, `diff`, `heads`, `cut` and `paste` only read it. |
+| `~/.pushwork/contacts.json` | Saved contact cards. |
+| `~/.pushwork/apps.json` | Apps you've added, and their keys. |
+
+Keyhive and documents sync with the repo's one sync server, which has to run keyhive. pushwork fetches its contact card from `/keyhive/contact-card` on the server's host when it needs it.
 
 ## Configuration
 
@@ -307,6 +392,12 @@ const {diff} = await status("./my-project")
 | `pasteSnarf` | `(cwd: string, selector?: string) => Promise<{ id; entries; name? }>` |
 | `showSnarfs` | `(cwd: string) => Promise<Snarf[]>` |
 | `nuclearizeRepo` | `(cwd: string, warn?: Warn) => Promise<void>` |
+| `keyhiveInfo` | `() => Promise<{ id; card }>` |
+| `addContact` / `listContacts` / `removeContact` | `(name, card)` / `()` / `(name)` |
+| `setContactAccess` | `(cwd: string, name: string, level: AccessLevel \| "none") => Promise<void>` |
+| `repoAccess` | `(cwd: string) => Promise<AccessEntry[]>` |
+| `setPublicAccess` | `(cwd: string, level: "read" \| "edit" \| "none", app?: string) => Promise<void>` |
+| `keyhiveApps` / `addKeyhiveApp` / `removeKeyhiveApp` / `createKeyhiveApp` | `()` / `(name, keyDoc, syncServer?)` / `(name)` / `(name, syncServer?, { edit? })` |
 
 Also exported: the URL helpers (`parseAutomergeUrl`, `stringifyAutomergeUrl`, `isValidAutomergeUrl`, `stripHeads`), the shapes (`vfsShape`, `patchworkFolderShape`, `isInArtifactDir`, `normalizeArtifactDir`, `readFileDocs`, `writeFileDocs`, `listShapes`, `removeShape`), `readAttributes`, `CONFIG_VERSION` and `DEFAULT_SERVER`.
 
@@ -317,6 +408,7 @@ type InitOpts = {
 	artifactDirectories?: readonly string[] // default: ["dist"]
 	online?: boolean // default: true
 	syncServer?: string // default: DEFAULT_SERVER
+	keyhive?: {serverAccess?: AccessLevel; publicApp?: string; publicAccess?: "read" | "edit"} // see Keyhive
 }
 
 type CloneOpts = {
@@ -369,7 +461,7 @@ node dist-bench/bench/incremental-bench.js --files 2000
 
 ## Design
 
-The [`design/`](./design/) directory documents how pushwork works under the hood: [document shapes](./design/shapes.md), [sync](./design/sync.md), [artifact directories](./design/artifacts.md), [config](./design/config.md), and [snarfs](./design/snarf.md).
+The [`design/`](./design/) directory documents how pushwork works under the hood: [document shapes](./design/shapes.md), [sync](./design/sync.md), [artifact directories](./design/artifacts.md), [config](./design/config.md), [snarfs](./design/snarf.md), and [keyhive](./design/keyhive.md).
 
 ## Contributing
 

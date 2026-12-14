@@ -11,6 +11,7 @@ This directory contains design documents for pushwork: how a directory tree is m
 | [`artifacts`](./artifacts.md) | Artifact directories as heads-pinned, immutable subtrees |
 | [`config`](./config.md) | The config file, and what happens to old versions |
 | [`snarf`](./snarf.md) | Offline stash: `cut` / `paste` / `snarfs` |
+| [`keyhive`](./keyhive.md) | Keyhive repos: encryption, keyhive sync, access, public access through app keys |
 
 ## Layers
 

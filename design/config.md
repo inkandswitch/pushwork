@@ -21,6 +21,9 @@ Per-repo configuration lives at `.pushwork/config.json`; document storage lives 
 | `shape` | Document layout: `"vfs"`, `"patchwork-folder"`, or a custom module path (see [`shapes`](./shapes.md)) |
 | `artifactDirectories` | Frozen subtrees (see [`artifacts`](./artifacts.md)) |
 | `syncServer` | Optional. Where document data syncs, when it isn't the default |
+
+Keyhive repos have no fields of their own: a 32-byte root id is what marks one (see [`keyhive`](./keyhive.md)).
+
 `readConfig` strips heads from `rootUrl`, because the root is always opened live so sync can change it.
 
 ## Older versions
