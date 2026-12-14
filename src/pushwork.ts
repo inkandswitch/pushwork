@@ -255,9 +255,10 @@ async function attach(opts: CloneOpts, mode: Attach, report: Reporter): Promise<
 			await writeLastSync(root, await recordOf(docs, remote));
 		} else if (mode === "merge") {
 			const present = await walk(root);
+			const targets = new Map([...remote.keys()].map(p => [p, inRepo(root, p)]));
 			for (const [posixPath, { bytes }] of remote) {
 				if (present.has(posixPath)) continue;
-				await writeFileMkdir(path.join(root, fromPosix(posixPath)), bytes);
+				await writeFileMkdir(targets.get(posixPath)!, bytes);
 			}
 		}
 
@@ -1057,10 +1058,12 @@ async function writeFiles(
 // Make the working tree hold exactly `files`, each labelled with its doc's url.
 // Paths in `keep` are left exactly as they are on disk: neither written nor deleted.
 async function materialize(root: string, files: Files, keep: ReadonlySet<string> = new Set()): Promise<void> {
+	// every path checked before anything is written
+	const targets = new Map([...files.keys()].map(p => [p, inRepo(root, p)]));
 	const present = await walk(root);
 	for (const [posixPath, { bytes }] of files) {
 		if (keep.has(posixPath) || byteEq(present.get(posixPath), bytes)) continue;
-		await writeFileMkdir(path.join(root, fromPosix(posixPath)), bytes);
+		await writeFileMkdir(targets.get(posixPath)!, bytes);
 	}
 	for (const posixPath of present.keys()) {
 		if (files.has(posixPath) || keep.has(posixPath)) continue;
@@ -1071,6 +1074,20 @@ async function materialize(root: string, files: Files, keep: ReadonlySet<string>
 }
 
 const fromPosix = (p: string) => p.split("/").join(path.sep);
+
+/**
+ * A repo path, as a root doc lists it, made a path under `root`. A root doc comes from the
+ * server and anyone who can edit it, so a path that could land outside the repo is refused.
+ */
+function inRepo(root: string, posixPath: string): string {
+	const parts = posixPath.split("/");
+	const target = path.resolve(root, ...parts);
+	const bad = parts.some(s => s === "" || s === "." || s === ".." || /[\\\0]/.test(s));
+	if (bad || !target.startsWith(path.resolve(root) + path.sep)) {
+		throw new Error(`the repo lists a path that would be written outside it, so nothing was written: ${JSON.stringify(posixPath)}`);
+	}
+	return target;
+}
 
 async function pruneEmptyDirs(root: string, relDir: string): Promise<void> {
 	for (let dir = relDir; dir && dir !== "." && dir !== path.sep; dir = path.dirname(dir)) {

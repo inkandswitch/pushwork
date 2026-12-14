@@ -1,8 +1,13 @@
 // Black-box: drive the built CLI against the hermetic test server.
 import * as fs from "fs/promises";
 import * as path from "path";
+import { createMemorySigner } from "@automerge/automerge-subduction";
 import * as tmp from "tmp";
 import { inject } from "vitest";
+import { storageDir } from "../../src/config";
+import { Docs } from "../../src/docs";
+import { FsStorage } from "../../src/storage";
+import type { AutomergeUrl } from "../../src/url";
 import { exists, pushwork, pushworkExit, readText, userFiles } from "../cli";
 import { homeEnv } from "../home";
 
@@ -16,6 +21,35 @@ const urlOf = async (dir: string) => (await pushwork(["url"], dir)).stdout.trim(
 async function sync(...repos: string[]) {
 	for (const r of repos) await pushwork(["sync"], r);
 }
+
+describe("untrusted root docs", () => {
+	let work: string;
+	beforeEach(() => {
+		work = tmp.dirSync({ unsafeCleanup: true }).name;
+	});
+
+	it("refuses a path that would land outside the repo, and writes nothing", async () => {
+		const a = path.join(work, "a");
+		await fs.mkdir(a);
+		await fs.writeFile(path.join(a, "a.txt"), "a");
+		await init(a);
+		const url = (await urlOf(a)) as AutomergeUrl;
+		// what someone with edit access to the root doc could do
+		const docs = await Docs.open({ storage: await FsStorage.open(storageDir(a)), signer: createMemorySigner(), server });
+		await docs.change<Record<string, unknown>>(url, d => {
+			d["../escape.txt"] = d["a.txt"];
+		});
+		await docs.sync();
+		await docs.close();
+
+		const b = path.join(work, "inside", "b");
+		const r = await pushworkExit(["clone", "--sync-server", server, url, b]);
+		expect(r.code).not.toBe(0);
+		expect(r.stderr + r.stdout).toMatch(/outside it/);
+		expect(await exists(path.join(work, "inside", "escape.txt"))).toBe(false);
+		expect(await exists(path.join(b, "a.txt"))).toBe(false);
+	});
+});
 
 describe("pushwork", () => {
 	let work: string;
