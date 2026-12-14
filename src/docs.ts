@@ -402,7 +402,9 @@ export class Docs {
 			if (!result.ok) debug("unsynced %s: %s", bare(id), result.error ?? "server kept requesting");
 			const entry = this.entries.get(id);
 			if (result.received && entry) {
-				entry.doc = A.loadIncremental(entry.doc, concat(await this.blobs(id)));
+				// read entry.doc after the await: a change made meanwhile is kept
+				const blobs = concat(await this.blobs(id));
+				entry.doc = A.loadIncremental(entry.doc, blobs);
 				entry.touched = true;
 			}
 			this.results.set(id, result);
