@@ -3,6 +3,7 @@ import {
 	Subduction,
 	setSubductionLogLevel,
 	type CommitId,
+	type KeyhiveAccess,
 	type PeerId,
 	type SedimentreeId,
 	type SedimentreeStorage,
@@ -32,7 +33,11 @@ const checkpoint = (commitId: string) => commitId.slice(0, 24);
 // keyhive only; plain docs store blobs as they are
 export type Codec = {
 	encode(id: DocumentId, head: string, parents: string[], bytes: Uint8Array): Promise<Uint8Array>;
-	decode(id: DocumentId, head: string, bytes: Uint8Array): Promise<Uint8Array | null>;
+	/**
+	 * A doc's blobs, as stored (head, bytes), to its plaintexts. All of them at once: a blob
+	 * can carry the keys of the blobs before it, and some only open with those.
+	 */
+	decode(id: DocumentId, blobs: (readonly [string, Uint8Array])[]): Promise<Uint8Array[]>;
 };
 
 export type DocsOptions = {
@@ -41,7 +46,14 @@ export type DocsOptions = {
 	server?: string;
 	codec?: Codec;
 	newId?: () => Promise<DocumentId>;
+	/** A keyhive for Subduction to sync with the server (its signer must be `signer`'s key). */
+	keyhive?: KeyhiveAccess;
+	/** Runs after close, e.g. to write back the keyhive the docs were opened with. */
+	onClose?: () => Promise<void>;
 };
+
+/** How a keyhive sync with the server went. */
+export type KeyhiveSync = { ok: boolean; ingested: boolean; error?: string };
 
 export type SyncReport = {
 	online: boolean;
@@ -52,6 +64,12 @@ export type SyncReport = {
 };
 
 type Entry = { doc: A.Doc<unknown>; dirty: boolean; touched: boolean };
+// one per keyhive frame Subduction handles; a round is several
+type KeyhiveOutcome = { ingested: boolean; confirmed: boolean; at: number };
+
+// a keyhive round is over once its frames stop coming for this long
+const KEYHIVE_QUIET_MS = 300;
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 type Result = { ok: boolean; received: boolean; error?: string };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -119,27 +137,80 @@ export class Docs {
 	// docs with a fragment held back until its head reaches the server
 	private waiting = new Set<DocumentId>();
 	private limit = limiter(16);
+	// set once the server leaves a keyhive round unanswered: it doesn't run keyhive
+	private keyhiveError?: string;
 
 	private constructor(
 		readonly node: Subduction,
 		private options: DocsOptions,
 		private connection: Connection,
+		private outcomes: KeyhiveOutcome[],
 	) {}
 
 	static async open(options: DocsOptions): Promise<Docs> {
 		if (!/subduction/.test(process.env.DEBUG ?? "")) setSubductionLogLevel("error");
-		const node = new Subduction({ signer: options.signer, storage: options.storage });
-		return new Docs(node, options, options.server ? await connect(node, options.server) : {});
+		const outcomes: KeyhiveOutcome[] = [];
+		const node = new Subduction({
+			signer: options.signer,
+			storage: options.storage,
+			keyhive: options.keyhive,
+			onKeyhiveOutcome: options.keyhive
+				? (_peer, ingested, confirmed) => outcomes.push({ ingested, confirmed, at: performance.now() })
+				: undefined,
+		});
+		const docs = new Docs(node, options, options.server ? await connect(node, options.server) : {}, outcomes);
+		// pull membership and keys before anything is decrypted or written
+		if (options.keyhive && docs.online) {
+			const r = await docs.syncKeyhive();
+			if (!r.ok) debug("initial keyhive sync: %s", r.error);
+		}
+		return docs;
+	}
+
+	/**
+	 * Sync keyhive with the server until a round moves nothing either way. Each round is a
+	 * full comparison, which the server always answers (a digest check between peers in sync
+	 * gets no reply, so there'd be nothing to wait for). Subduction only starts the round; it
+	 * is over once its frames stop arriving.
+	 *
+	 * A round the server took something new in from is followed by another: it chose what to
+	 * send before taking that in, and what we sent can open more to us (a published key's
+	 * holder becomes one in the server's eyes only once it has the holder's delegation).
+	 */
+	async syncKeyhive(): Promise<KeyhiveSync> {
+		const peer = this.peer;
+		if (!this.options.keyhive) return { ok: true, ingested: false };
+		if (!peer) return { ok: false, ingested: false, error: "offline" };
+		if (this.keyhiveError) return { ok: false, ingested: false, error: this.keyhiveError };
+		let ingested = false;
+		for (let round = 0; round < SYNC_ROUNDS; round++) {
+			const from = this.outcomes.length;
+			const start = performance.now();
+			try {
+				await this.node.fullSyncKeyhiveWithPeer(peer);
+			} catch (e) {
+				return { ok: false, ingested, error: message(e) };
+			}
+			for (;;) {
+				await sleep(50);
+				const now = performance.now();
+				const last = this.outcomes.at(-1);
+				if (this.outcomes.length > from && last && now - last.at >= KEYHIVE_QUIET_MS) break;
+				if (now - start >= TIMEOUT_MS) {
+					if (this.outcomes.length === from) this.keyhiveError = "the server didn't answer the keyhive sync";
+					return { ok: false, ingested, error: this.keyhiveError ?? "the keyhive sync timed out" };
+				}
+			}
+			const frames = this.outcomes.slice(from);
+			debug("keyhive round %d: %s", round, frames.map(o => `${o.ingested ? "I" : "-"}${o.confirmed ? "C" : "-"}`).join(","));
+			if (!frames.some(o => o.ingested || o.confirmed)) return { ok: true, ingested };
+			ingested ||= frames.some(o => o.ingested);
+		}
+		return { ok: true, ingested };
 	}
 
 	/** Automerge's updateText, for use inside `change` by code (such as a custom shape) that can't import pushwork's Automerge. */
 	readonly updateText = A.updateText;
-
-	/** Connect to another server, such as a keyhive server, that docs don't sync with. */
-	async connect(server: string): Promise<void> {
-		const { peer, error } = await connect(this.node, server);
-		if (!peer) throw new Error(`could not connect to ${server}: ${error}`);
-	}
 
 	get peer(): PeerId | undefined {
 		return this.connection.peer;
@@ -214,6 +285,11 @@ export class Docs {
 	async sync(urls = this.urls()): Promise<SyncReport> {
 		if (!this.online) return this.report();
 		await this.save();
+		// the server accepts a doc's writes only once it has the membership that allows them
+		if (this.options.keyhive) {
+			const r = await this.syncKeyhive();
+			if (!r.ok) debug("keyhive sync before docs: %s", r.error);
+		}
 		const ids = urls.map(url => parseAutomergeUrl(url).documentId);
 		await Promise.all(ids.map(id => this.syncDoc(id)));
 		// a fragment held back until its head reached the server (see write) can go now
@@ -245,13 +321,21 @@ export class Docs {
 		};
 	}
 
+	// whatever fails, the node is closed and onClose runs (it writes the keyhive archive back)
 	async close(): Promise<void> {
-		await this.save();
-		for (const [id, entry] of this.entries) {
-			if (entry.touched) await this.compact(id, entry.doc);
+		try {
+			await this.save();
+			for (const [id, entry] of this.entries) {
+				if (entry.touched) await this.compact(id, entry.doc);
+			}
+		} finally {
+			try {
+				await this.node.close();
+				this.node.free();
+			} finally {
+				await this.options.onClose?.();
+			}
 		}
-		await this.node.close();
-		this.node.free();
 	}
 
 	private entry(id: DocumentId): Promise<Entry> {
@@ -293,18 +377,7 @@ export class Docs {
 		const all = [...(await load(commits, storage.loadCommit)), ...(await load(fragments, storage.loadFragment))];
 		const items = all.filter((item): item is readonly [CommitId, Uint8Array] => item[1] !== undefined);
 		if (!codec) return items.map(([, blob]) => blob);
-		// Decrypting a blob can reveal its predecessors' keys, and some blobs only open with
-		// those (anything encrypted before this reader was given access), so retry the ones
-		// that failed for as long as each pass opens more.
-		const decoded: (Uint8Array | null)[] = items.map(() => null);
-		let pending = items.map((_, i) => i);
-		while (pending.length) {
-			const results = await Promise.all(pending.map(i => codec.decode(id, items[i][0], items[i][1])));
-			const failed = pending.filter((i, k) => (decoded[i] = results[k]) === null);
-			if (failed.length === pending.length) break;
-			pending = failed;
-		}
-		return decoded.filter(blob => blob !== null);
+		return codec.decode(id, items);
 	}
 
 	private async onDisk(sid: SedimentreeId) {

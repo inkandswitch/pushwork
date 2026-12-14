@@ -1,11 +1,26 @@
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { contactCardUrl, fetchServerCard, openHive } from "../../src/keyhive";
+import { createMemorySigner, createMemoryStorage } from "@automerge/automerge-subduction";
+import { ChangeId, MemberedId, Power } from "@keyhive/keyhive";
+import { Docs } from "../../src/docs";
+import {
+	contactCardUrl,
+	fetchServerCard,
+	inMemoryHive,
+	openHive,
+	receiveServerCard,
+	type Hive,
+} from "../../src/keyhive";
 import { startServer } from "../server";
 
 const seed = () => crypto.getRandomValues(new Uint8Array(32));
 const tmpFile = async () => path.join(await fs.mkdtemp(path.join(os.tmpdir(), "pushwork-hive-")), "archive");
+
+// a Docs on `server` whose Subduction signs as `hive`
+async function docsFor(server: string, s: Uint8Array, hive: Hive) {
+	return Docs.open({ storage: createMemoryStorage(), signer: createMemorySigner(s), server, keyhive: hive.access });
+}
 
 describe("contactCardUrl", () => {
 	it("serves the card over http(s) on the sync server's host", () => {
@@ -78,4 +93,50 @@ describe("keyhive sync through a server", () => {
 			await server.close();
 		}
 	});
+
+	it("brings a grant to its grantee through the server", async () => {
+		const server = await startServer(undefined, { keyhive: true });
+		const [aliceSeed, bobSeed] = [seed(), seed()];
+		const [alice, bob] = [await inMemoryHive(aliceSeed), await inMemoryHive(bobSeed)];
+		try {
+			const relay = await receiveServerCard(alice, await fetchServerCard(server.url));
+			const bobCard = await bob.run(() => bob.keyhive.contactCard());
+			const secret = new TextEncoder().encode("hello bob");
+			const { doc, encrypted } = await alice.run(async () => {
+				await alice.keyhive.receiveContactCard(bobCard);
+				const doc = await alice.keyhive.generateDocument([], new ChangeId(new Uint8Array(32).fill(1)), []);
+				await alice.keyhive.addMember(relay, MemberedId.document(doc), Power.relay());
+				await alice.keyhive.addMember(bob.keyhive.id.toIdentifier(), MemberedId.document(doc), Power.read());
+				const enc = await alice.keyhive.tryEncrypt(doc, new ChangeId(new Uint8Array(32).fill(2)), [], secret);
+				return { doc, encrypted: enc.encryptedContent() };
+			});
+
+			const aliceDocs = await docsFor(server.url, aliceSeed, alice);
+			const pushed = await aliceDocs.syncKeyhive();
+			expect(pushed.ok).toBe(true);
+			await aliceDocs.close();
+
+			// Bob only ever talks to the server; opening pulls what it relays to him
+			const bobDocs = await docsFor(server.url, bobSeed, bob);
+			expect(await bob.run(() => bob.keyhive.hasDocument(doc))).toBe(true);
+			expect(await bob.run(() => bob.keyhive.tryDecrypt(doc, encrypted))).toEqual(secret);
+			expect((await bobDocs.syncKeyhive()).ingested).toBe(false);
+			await bobDocs.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("reports a server that doesn't run keyhive", async () => {
+		const server = await startServer();
+		const s = seed();
+		try {
+			const docs = await docsFor(server.url, s, await inMemoryHive(s));
+			const r = await docs.syncKeyhive();
+			expect(r.ok).toBe(false);
+			await docs.close();
+		} finally {
+			await server.close();
+		}
+	}, 30_000);
 });
