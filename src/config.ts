@@ -38,6 +38,9 @@ export type Migratable = { rootUrl: string; shape: string; artifactDirectories?:
 export async function readOldConfig(root: string): Promise<Migratable | undefined> {
 	const old: OldConfig = JSON.parse(await fs.readFile(path.join(root, DIR, CONFIG), "utf8"));
 	if (old.version === CONFIG_VERSION) return undefined;
+	if (typeof old.version === "number" && old.version > CONFIG_VERSION) {
+		throw new Error(`pushwork config version ${old.version} is newer than this pushwork (${CONFIG_VERSION}); upgrade pushwork`);
+	}
 	const original = old.version === undefined && old.rootUrl === undefined;
 	if (old.backend === "legacy" || (original && !old.subduction)) {
 		throw new Error(
