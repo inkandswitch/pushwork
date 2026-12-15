@@ -59,7 +59,7 @@ export function byteEq(a: Uint8Array | undefined, b: Uint8Array): boolean {
 	return true;
 }
 
-export async function writeFileAtomic(
+export async function writeFileMkdir(
 	target: string,
 	bytes: Uint8Array,
 ): Promise<void> {
@@ -67,3 +67,12 @@ export async function writeFileAtomic(
 	await fs.writeFile(target, bytes);
 }
 
+let tmpCount = 0;
+
+/** Write via a temp file and rename, so a reader never sees a half-written file. */
+export async function writeFileAtomic(target: string, bytes: Uint8Array): Promise<void> {
+	await fs.mkdir(path.dirname(target), { recursive: true });
+	const tmp = `${target}.${process.pid}-${tmpCount++}.tmp`;
+	await fs.writeFile(tmp, bytes);
+	await fs.rename(tmp, target);
+}

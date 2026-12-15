@@ -1,18 +1,16 @@
 import * as fs from "fs/promises";
 import * as path from "path";
-import type { AutomergeUrl } from "@automerge/automerge-repo";
-import { stripHeads } from "./shapes/file.js";
+import { stripHeads, type AutomergeUrl } from "./url.js";
 
-export type Backend = "legacy" | "subduction";
-
-export const CONFIG_VERSION = 5;
+export const CONFIG_VERSION = 6;
 
 export interface PushworkConfig {
 	version: typeof CONFIG_VERSION;
 	rootUrl: AutomergeUrl;
-	backend: Backend;
 	shape: string;
 	artifactDirectories: string[];
+	/** Where document data syncs; unset means the default. */
+	syncServer?: string;
 }
 
 const DIR = ".pushwork";
@@ -22,28 +20,69 @@ const STORAGE = "storage";
 export const pushworkDir = (root: string) => path.join(root, DIR);
 export const storageDir = (root: string) => path.join(root, DIR, STORAGE);
 
+// fields of the configs written by pushwork 1 and 2
+type OldConfig = {
+	version?: number;
+	rootUrl?: string;
+	root_directory_url?: string;
+	shape?: string;
+	backend?: string;
+	subduction?: boolean;
+	artifactDirectories?: string[];
+	artifact_directories?: string[];
+};
+
+export type Migratable = { rootUrl: string; shape: string; artifactDirectories?: string[] };
+
+/** What `pushwork migrate` needs from a pre-v6 config, or undefined if it's current. */
+export async function readOldConfig(root: string): Promise<Migratable | undefined> {
+	const old: OldConfig = JSON.parse(await fs.readFile(path.join(root, DIR, CONFIG), "utf8"));
+	if (old.version === CONFIG_VERSION) return undefined;
+	if (typeof old.version === "number" && old.version > CONFIG_VERSION) {
+		throw new Error(`pushwork config version ${old.version} is newer than this pushwork (${CONFIG_VERSION}); upgrade pushwork`);
+	}
+	const original = old.version === undefined && old.rootUrl === undefined;
+	if (old.backend === "legacy" || (original && !old.subduction)) {
+		throw new Error(
+			"this repo's data is on the retired sync3 server; `rm -rf .pushwork && pushwork init` republishes it as a new repo",
+		);
+	}
+	const rootUrl = old.rootUrl ?? old.root_directory_url ?? (await snapshotRootUrl(root));
+	if (!rootUrl) throw new Error("old pushwork config has no root url");
+	return {
+		rootUrl,
+		shape: old.shape ?? (original ? "patchwork-folder" : "vfs"),
+		artifactDirectories: old.artifactDirectories ?? old.artifact_directories,
+	};
+}
+
+// the original pushwork kept its root url in snapshot.json
+async function snapshotRootUrl(root: string): Promise<string | undefined> {
+	try {
+		const snap = JSON.parse(await fs.readFile(path.join(root, DIR, "snapshot.json"), "utf8"));
+		return snap.rootDirectoryUrl;
+	} catch {
+		return undefined;
+	}
+}
+
 export async function readConfig(root: string): Promise<PushworkConfig> {
 	const text = await fs.readFile(path.join(root, DIR, CONFIG), "utf8");
-	const parsed = JSON.parse(text) as Partial<PushworkConfig>;
+	const parsed = JSON.parse(text);
 	if (parsed.version !== CONFIG_VERSION) {
 		throw new Error(
-			`pushwork config version mismatch: expected ${CONFIG_VERSION}, got ${parsed.version ?? "(missing)"} — run \`pushwork migrate\` to upgrade it`,
+			`pushwork config version ${parsed.version ?? "(none)"} is from pushwork 2 — run \`pushwork migrate\``,
 		);
 	}
 	if (!parsed.rootUrl) throw new Error("pushwork config missing rootUrl");
-	if (!parsed.backend) throw new Error("pushwork config missing backend");
 	if (!parsed.shape) throw new Error("pushwork config missing shape");
 	return {
 		version: CONFIG_VERSION,
-		// The root folder doc must always be opened live so sync can mutate it.
-		// Older configs (e.g. migrated from the original pushwork) sometimes
-		// stored a heads-pinned `root_directory_url`; carrying those heads
-		// forward would yield a view-only handle that throws on edit. Strip
-		// them here — the documentId (the repo's identity) is preserved.
+		// the root is always opened live so sync can change it
 		rootUrl: stripHeads(parsed.rootUrl),
-		backend: parsed.backend,
 		shape: parsed.shape,
 		artifactDirectories: parsed.artifactDirectories ?? [],
+		syncServer: parsed.syncServer,
 	};
 }
 

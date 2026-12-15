@@ -1,0 +1,3 @@
+[default]
+# base58 fixtures (document ids, heads) are random letters, not words
+extend-ignore-re = ['"[1-9A-HJ-NP-Za-km-z]{20,}"']
